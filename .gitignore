@@ -40,3 +40,7 @@ Thumbs.db
 
 # PyInstaller
 *.spec
+
+# Download cache
+/tools/erofs_parser/vendor/
+/release/
