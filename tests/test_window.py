@@ -35,3 +35,10 @@ def test_category_filter_updates_visible_cards() -> None:
     assert window.grid.count() == len(tools_for_category("File Parsing"))
 
     window.close()
+
+
+def test_tool_executable_candidates_include_release_layout() -> None:
+    candidates = ToolboxWindow._tool_executable_candidates(TOOLS[0])
+
+    assert any("release" in str(path) for path in candidates)
+    assert candidates[0].name == "erofs-parser.exe"
