@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 
 from erofs_parser.core import (
     build_extract_command,
+    default_output_dir,
     find_cygwin_dll,
     find_fsck_erofs,
     process_environment,
@@ -135,6 +136,7 @@ class ErofsParserWindow(QMainWindow):
         )
         if path:
             self.image_input.setText(path)
+            self.output_input.setText(str(default_output_dir(Path(path))))
 
     def _choose_output(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "Select output folder")
@@ -152,7 +154,8 @@ class ErofsParserWindow(QMainWindow):
         fsck_path = find_fsck_erofs()
         cygwin_path = find_cygwin_dll()
         image_path = Path(self.image_input.text().strip())
-        output_dir = Path(self.output_input.text().strip())
+        output_text = self.output_input.text().strip()
+        output_dir = Path(output_text) if output_text else default_output_dir(image_path)
 
         if fsck_path is None:
             QMessageBox.warning(self, "Missing fsck.erofs", "Place fsck.erofs.exe next to this tool or in bin/.")
@@ -163,6 +166,7 @@ class ErofsParserWindow(QMainWindow):
         if not image_path.is_file():
             QMessageBox.warning(self, "Invalid IMG", "Select an existing IMG file.")
             return
+        self.output_input.setText(str(output_dir))
         if not output_dir.exists():
             output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -186,41 +190,13 @@ class ErofsParserWindow(QMainWindow):
         QApplication.instance().setFont(QFont("Microsoft YaHei UI", 10))
         self.setStyleSheet(
             """
-            #title {
-                font-size: 24px;
-                font-weight: 700;
-                color: #1f2328;
-            }
-            #subtitle, #runtimeStatus {
-                color: #5d6778;
-            }
-            #panel {
-                background: white;
-                border: 1px solid #d8dee7;
-                border-radius: 8px;
-            }
-            QLineEdit, QPlainTextEdit {
-                background: white;
-                border: 1px solid #cbd5e1;
-                border-radius: 6px;
-                padding: 7px 9px;
-            }
-            QPushButton {
-                border-radius: 6px;
-                padding: 7px 14px;
-                font-weight: 600;
-                background: #f8fafc;
-                color: #1f2328;
-                border: 1px solid #cbd5e1;
-            }
-            #primaryButton {
-                background: #2f80ed;
-                color: white;
-                border: 1px solid #2f80ed;
-            }
-            #logOutput {
-                font-family: Consolas, Microsoft YaHei UI;
-            }
+            #title { font-size: 24px; font-weight: 700; color: #1f2328; }
+            #subtitle, #runtimeStatus { color: #5d6778; }
+            #panel { background: white; border: 1px solid #d8dee7; border-radius: 8px; }
+            QLineEdit, QPlainTextEdit { background: white; border: 1px solid #cbd5e1; border-radius: 6px; padding: 7px 9px; }
+            QPushButton { border-radius: 6px; padding: 7px 14px; font-weight: 600; background: #f8fafc; color: #1f2328; border: 1px solid #cbd5e1; }
+            #primaryButton { background: #2f80ed; color: white; border: 1px solid #2f80ed; }
+            #logOutput { font-family: Consolas, Microsoft YaHei UI; }
             """
         )
 
