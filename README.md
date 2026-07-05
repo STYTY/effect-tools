@@ -1,6 +1,6 @@
 # effect-tools
 
-A PySide6 desktop toolbox inspired by the compact Chinese utility-suite style: category navigation on the left, tool cards in the main area, and a clear status strip for quick operations.
+A PySide6 desktop toolbox inspired by the compact Chinese utility-suite style: tool cards in the main area, a right-side category menu, and standalone sub-tools for heavier workflows.
 
 ## Quick start
 
@@ -37,8 +37,13 @@ Build the Windows executable. This script always runs validation before PyInstal
 python scripts/build_exe.py
 ```
 
-The executable is written to `dist/effect-tools.exe`.
+The main executable is written to `dist/effect-tools.exe`.
+The EROFS parser executable is written to `tools/erofs_parser/dist/erofs-parser.exe`.
+
+For the EROFS parser, place `fsck.erofs.exe` or `fsck.erofs` and `cygwin.dll` or `cygwin1.dll` next to `erofs-parser.exe`, or in `tools/erofs_parser/bin` during development. The parser runs `fsck.erofs --extract=<output_dir> <image.img>`.
 
 ## Current scope
 
-This is an initial scaffold. The app includes placeholder tool cards for system, storage, network, effects, and settings workflows so real tools can be wired in later.
+Current tool:
+
+- File Parsing / EROFS Parser: launches a standalone PySide6 tool for extracting EROFS IMG files through `fsck.erofs`.
