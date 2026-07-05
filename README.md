@@ -37,8 +37,22 @@ Build the Windows executable. This script always runs validation before PyInstal
 python scripts/build_exe.py
 ```
 
-The main executable is written to `dist/effect-tools.exe`.
-The EROFS parser executable is written to `tools/erofs_parser/dist/erofs-parser.exe`.
+The build assembles a runnable folder at `release/effect-tools`.
+
+```text
+release/effect-tools/
+  effect-tools.exe
+  tools/
+    erofs_parser/
+      erofs-parser.exe
+      bin/
+        fsck.erofs.exe
+        cygwin1.dll
+        *.dll
+```
+
+The main executable is also written to `dist/effect-tools.exe`.
+The EROFS parser executable is also written to `tools/erofs_parser/dist/erofs-parser.exe`.
 
 For the EROFS parser, place `fsck.erofs.exe` or `fsck.erofs` and `cygwin.dll` or `cygwin1.dll` next to `erofs-parser.exe`, or in `tools/erofs_parser/bin` during development. The parser runs `fsck.erofs --extract=<output_dir> <image.img>`.
 
@@ -47,3 +61,14 @@ For the EROFS parser, place `fsck.erofs.exe` or `fsck.erofs` and `cygwin.dll` or
 Current tool:
 
 - File Parsing / EROFS Parser: launches a standalone PySide6 tool for extracting EROFS IMG files through `fsck.erofs`.
+
+## Licensing and commercial use
+
+The effect-tools application code is MIT licensed and can be used commercially.
+
+The bundled EROFS extraction runtime contains third-party open source components:
+
+- `fsck.erofs.exe` from `erofs-utils-cygwin`, GPL-2.0 family
+- `cygwin1.dll` and related Cygwin runtime DLLs, GPL/LGPL/Cygwin runtime terms
+
+Commercial use and paid distribution are allowed by these licenses, but redistribution must keep the notices/license texts and satisfy GPL/LGPL source and redistribution obligations. See `THIRD_PARTY_NOTICES.md` and `licenses/`.
