@@ -7,6 +7,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ENTRYPOINT = ROOT / "src" / "effect_tools" / "__main__.py"
+EROFS_TOOL = ROOT / "tools" / "erofs_parser"
 
 
 def run(command: list[str]) -> None:
@@ -16,6 +17,7 @@ def run(command: list[str]) -> None:
 
 def main() -> int:
     run([sys.executable, "scripts/validate.py"])
+    run([sys.executable, "tools/erofs_parser/build_exe.py"])
     run(
         [
             sys.executable,
@@ -33,6 +35,7 @@ def main() -> int:
         ]
     )
     print(f"Built {ROOT / 'dist' / 'effect-tools.exe'}")
+    print(f"Built {EROFS_TOOL / 'dist' / 'erofs-parser.exe'}")
     return 0
 
 
