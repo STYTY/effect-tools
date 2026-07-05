@@ -30,8 +30,8 @@ def test_category_filter_updates_visible_cards() -> None:
     _app()
     window = ToolboxWindow()
 
-    window._filter_tools("Network")
+    window._filter_tools("File Parsing")
 
-    assert window.grid.count() == len(tools_for_category("Network"))
+    assert window.grid.count() == len(tools_for_category("File Parsing"))
 
     window.close()
