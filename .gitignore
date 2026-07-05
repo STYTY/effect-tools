@@ -37,3 +37,6 @@ Thumbs.db
 *.sqlite3
 *.db
 .local/
+
+# PyInstaller
+*.spec
