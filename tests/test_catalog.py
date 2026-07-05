@@ -9,10 +9,11 @@ def test_all_tools_have_known_categories() -> None:
 
 
 def test_tools_for_category_filters_expected_items() -> None:
-    system_tools = tools_for_category("System")
+    file_tools = tools_for_category("File Parsing")
 
-    assert len(system_tools) == 2
-    assert {tool.name for tool in system_tools} == {"System Overview", "Process Viewer"}
+    assert len(file_tools) == 1
+    assert file_tools[0].name == "EROFS Parser"
+    assert file_tools[0].executable == "tools/erofs_parser/erofs-parser.exe"
 
 
 def test_all_category_returns_every_tool() -> None:
