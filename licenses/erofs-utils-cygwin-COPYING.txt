@@ -1,0 +1,9 @@
+Valid-License-Identifier: GPL-2.0
+Valid-License-Identifier: GPL-2.0-only
+Valid-License-Identifier: GPL-2.0+
+Valid-License-Identifier: GPL-2.0-or-later
+SPDX-URL: https://spdx.org/licenses/GPL-2.0.html
+
+The bundled fsck.erofs.exe is from https://github.com/affggh/erofs-utils-cygwin release 1.4-dirty. See that upstream project and release for the full corresponding source and license details.
+
+This placeholder keeps the license reference in the repository. The local release folder includes the downloaded COPYING text used for packaging.
