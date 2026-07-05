@@ -17,6 +17,28 @@ Or run directly:
 python -m effect_tools
 ```
 
+## Validate and build
+
+Install the build dependencies:
+
+```powershell
+pip install -e ".[build]" pytest
+```
+
+Run validation:
+
+```powershell
+python scripts/validate.py
+```
+
+Build the Windows executable. This script always runs validation before PyInstaller:
+
+```powershell
+python scripts/build_exe.py
+```
+
+The executable is written to `dist/effect-tools.exe`.
+
 ## Current scope
 
 This is an initial scaffold. The app includes placeholder tool cards for system, storage, network, effects, and settings workflows so real tools can be wired in later.
