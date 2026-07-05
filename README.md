@@ -19,10 +19,13 @@ python -m effect_tools
 
 ## Validate and build
 
-Install the build dependencies:
+Install the pinned Python dependencies:
 
 ```powershell
-pip install -e ".[build]" pytest
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+pip install -e .
 ```
 
 Run validation:
@@ -36,6 +39,8 @@ Build the Windows executable. This script always runs validation before PyInstal
 ```powershell
 python scripts/build_exe.py
 ```
+
+The build script always runs validation first. If validation fails, PyInstaller will not run.
 
 The build assembles a runnable folder at `release/effect-tools`.
 
@@ -55,6 +60,10 @@ The main executable is also written to `dist/effect-tools.exe`.
 The EROFS parser executable is also written to `tools/erofs_parser/dist/erofs-parser.exe`.
 
 For the EROFS parser, place `fsck.erofs.exe` or `fsck.erofs` and `cygwin.dll` or `cygwin1.dll` next to `erofs-parser.exe`, or in `tools/erofs_parser/bin` during development. The parser runs `fsck.erofs --extract=<output_dir> <image.img>`.
+
+## Dependency freeze
+
+`requirements.txt` is generated from the working build environment and pins the Python packages used for validation and PyInstaller packaging. Reinstalling from this file avoids resolving newer dependency versions during future builds.
 
 ## Current scope
 
