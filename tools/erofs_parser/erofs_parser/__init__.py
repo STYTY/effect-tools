@@ -1,0 +1,1 @@
+"""Standalone EROFS parser tool."""
