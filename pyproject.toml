@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "effect-tools"
+version = "0.1.0"
+description = "A PySide6 desktop toolbox for practical utilities."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6>=6.7",
+]
+
+[project.scripts]
+effect-tools = "effect_tools.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
