@@ -52,6 +52,7 @@ release/effect-tools/
       erofs-parser.exe
       bin/
         fsck.erofs.exe
+        mkfs.erofs.exe
         cygwin1.dll
         *.dll
 ```
@@ -60,6 +61,8 @@ The main executable is also written to `dist/effect-tools.exe`.
 The EROFS parser executable is also written to `tools/erofs_parser/dist/erofs-parser.exe`.
 
 For the EROFS parser, place `fsck.erofs.exe` or `fsck.erofs` and `cygwin.dll` or `cygwin1.dll` next to `erofs-parser.exe`, or in `tools/erofs_parser/bin` during development. The parser runs `fsck.erofs --extract=<output_dir> <image.img>`.
+
+When an IMG file is selected, the output folder defaults to a sibling folder named after the image stem with `_output` appended. For example, `system.img` extracts to `system_output`.
 
 ## Dependency freeze
 
