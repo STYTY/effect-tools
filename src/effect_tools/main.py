@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import subprocess
 import sys
+from pathlib import Path
 
 from PySide6.QtGui import QColor, QFont, QIcon, QPalette
 from PySide6.QtWidgets import (
@@ -42,9 +44,9 @@ class ToolCard(QFrame):
         status = QLabel(item.status)
         status.setObjectName("cardStatus")
 
-        launch = QPushButton("Open")
+        launch = QPushButton("Launch")
         launch.setObjectName("launchButton")
-        launch.clicked.connect(self._show_placeholder_status)
+        launch.clicked.connect(self._launch_tool)
 
         top_row = QHBoxLayout()
         top_row.addWidget(title)
@@ -64,10 +66,10 @@ class ToolCard(QFrame):
         layout.addStretch()
         layout.addLayout(bottom_row)
 
-    def _show_placeholder_status(self) -> None:
+    def _launch_tool(self) -> None:
         window = self.window()
         if isinstance(window, ToolboxWindow):
-            window.statusBar().showMessage(f"{self.item.name} is a placeholder for now.", 4000)
+            window.launch_tool(self.item)
 
 
 class ToolboxWindow(QMainWindow):
@@ -90,8 +92,8 @@ class ToolboxWindow(QMainWindow):
         sidebar = self._build_sidebar()
         content = self._build_content()
 
-        root_layout.addWidget(sidebar)
         root_layout.addWidget(content, 1)
+        root_layout.addWidget(sidebar)
         self.setCentralWidget(root)
 
         status_bar = QStatusBar()
@@ -103,10 +105,10 @@ class ToolboxWindow(QMainWindow):
         sidebar.setObjectName("sidebar")
         sidebar.setFixedWidth(210)
 
-        app_name = QLabel("effect-tools")
+        app_name = QLabel("Menu")
         app_name.setObjectName("appName")
 
-        subtitle = QLabel("Utility Toolbox")
+        subtitle = QLabel("effect-tools")
         subtitle.setObjectName("appSubtitle")
 
         self.category_list = QListWidget()
@@ -117,7 +119,7 @@ class ToolboxWindow(QMainWindow):
         self.category_list.setCurrentRow(0)
         self.category_list.currentTextChanged.connect(self._filter_tools)
 
-        footer = QLabel("Local tools first")
+        footer = QLabel("Local executable tools")
         footer.setObjectName("sidebarFooter")
 
         layout = QVBoxLayout(sidebar)
@@ -156,10 +158,10 @@ class ToolboxWindow(QMainWindow):
         header = QFrame()
         header.setObjectName("header")
 
-        title = QLabel("Toolbox")
+        title = QLabel("File Parsing")
         title.setObjectName("pageTitle")
 
-        summary = QLabel("Quick access to diagnostics, cleanup, network checks, and effect helpers.")
+        summary = QLabel("Dedicated parsers and extractors are launched as standalone tools.")
         summary.setObjectName("pageSummary")
         summary.setWordWrap(True)
 
@@ -193,6 +195,23 @@ class ToolboxWindow(QMainWindow):
 
         self.statusBar().showMessage(f"Showing {len(visible_cards)} tools in {category}.", 2500)
 
+    def launch_tool(self, item: ToolItem) -> None:
+        exe_path = self._tool_executable_path(item)
+        if not exe_path.exists():
+            self.statusBar().showMessage(f"Missing executable: {exe_path}", 8000)
+            return
+
+        subprocess.Popen([str(exe_path)], cwd=exe_path.parent)
+        self.statusBar().showMessage(f"Launched {item.name}.", 4000)
+
+    @staticmethod
+    def _tool_executable_path(item: ToolItem) -> Path:
+        if getattr(sys, "frozen", False):
+            base_dir = Path(sys.executable).resolve().parent
+        else:
+            base_dir = Path(__file__).resolve().parents[2]
+        return base_dir / item.executable
+
     def _apply_theme(self) -> None:
         palette = self.palette()
         palette.setColor(QPalette.ColorRole.Window, QColor("#f4f6f8"))
@@ -209,7 +228,7 @@ class ToolboxWindow(QMainWindow):
             }
             #sidebar {
                 background: #1f2933;
-                border-right: 1px solid #111827;
+                border-left: 1px solid #111827;
             }
             #appName {
                 color: #f8fafc;
