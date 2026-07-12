@@ -15,6 +15,12 @@ def test_tools_for_category_filters_expected_items() -> None:
     assert file_tools[0].name == "EROFS Parser"
     assert file_tools[0].executable == "tools/erofs_parser/erofs-parser.exe"
 
+    reminder_tools = tools_for_category("Reminders")
+
+    assert len(reminder_tools) == 1
+    assert reminder_tools[0].name == "Reminder Tool"
+    assert reminder_tools[0].executable == "tools/reminder/reminder-tool.exe"
+
 
 def test_all_category_returns_every_tool() -> None:
     assert tools_for_category("All") == TOOLS
