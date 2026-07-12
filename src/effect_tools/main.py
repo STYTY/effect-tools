@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import subprocess
 import sys
+import subprocess
 from pathlib import Path
 
 from PySide6.QtGui import QColor, QFont, QIcon, QPalette
@@ -14,12 +14,12 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
-    QMessageBox,
     QPushButton,
     QSizePolicy,
     QStatusBar,
     QVBoxLayout,
     QWidget,
+    QMessageBox,
 )
 
 from effect_tools.catalog import CATEGORIES, TOOLS, ToolItem
@@ -167,13 +167,13 @@ class ToolboxWindow(QMainWindow):
         summary.setObjectName("pageSummary")
         summary.setWordWrap(True)
 
-        notices = QPushButton("Open Source Notices")
-        notices.setObjectName("secondaryButton")
-        notices.clicked.connect(self._show_open_source_notices)
-
         refresh = QPushButton("Refresh")
         refresh.setObjectName("secondaryButton")
         refresh.clicked.connect(lambda: self.statusBar().showMessage("Tool list refreshed.", 3000))
+
+        notices = QPushButton("Open Source Notices")
+        notices.setObjectName("secondaryButton")
+        notices.clicked.connect(self._show_open_source_notices)
 
         title_group = QVBoxLayout()
         title_group.setSpacing(4)
@@ -228,12 +228,12 @@ class ToolboxWindow(QMainWindow):
             return [base_dir / item.executable]
 
         project_root = Path(__file__).resolve().parents[2]
-        executable_name = Path(item.executable).name
-        tool_dir = project_root / "tools" / "erofs_parser"
+        executable_path = Path(item.executable)
+        tool_dir = project_root / executable_path.parent
         return [
             project_root / "release" / "effect-tools" / item.executable,
             project_root / item.executable,
-            tool_dir / "dist" / executable_name,
+            tool_dir / "dist" / executable_path.name,
         ]
 
     def _apply_theme(self) -> None:
@@ -247,25 +247,90 @@ class ToolboxWindow(QMainWindow):
 
         self.setStyleSheet(
             """
-            QMainWindow { background: #f4f6f8; }
-            #sidebar { background: #1f2933; border-left: 1px solid #111827; }
-            #appName { color: #f8fafc; font-size: 22px; font-weight: 700; }
-            #appSubtitle, #sidebarFooter { color: #9fb0c3; }
-            #categoryList { background: transparent; border: none; color: #d7dee8; outline: 0; }
-            #categoryList::item { border-radius: 6px; margin: 3px 0; padding: 10px 12px; }
-            #categoryList::item:selected { background: #2f80ed; color: white; }
-            #categoryList::item:hover { background: #334155; }
-            #content { background: #f4f6f8; }
-            #header, #toolCard { background: white; border: 1px solid #d8dee7; border-radius: 8px; }
-            #pageTitle { color: #1f2328; font-size: 24px; font-weight: 700; }
-            #pageSummary, #cardDescription, #cardStatus { color: #5d6778; }
-            #cardTitle { color: #1f2328; font-size: 16px; font-weight: 700; }
-            #categoryBadge { background: #e8f1ff; color: #1d5fbf; border-radius: 6px; padding: 4px 8px; font-size: 12px; }
-            QPushButton { border-radius: 6px; padding: 7px 14px; font-weight: 600; }
-            #launchButton { background: #2f80ed; color: white; border: 1px solid #2f80ed; }
-            #launchButton:hover { background: #1f6fd1; }
-            #secondaryButton { background: #f8fafc; color: #1f2328; border: 1px solid #cbd5e1; }
-            QStatusBar { background: #ffffff; color: #5d6778; border-top: 1px solid #d8dee7; }
+            QMainWindow {
+                background: #f4f6f8;
+            }
+            #sidebar {
+                background: #1f2933;
+                border-right: 1px solid #111827;
+            }
+            #appName {
+                color: #f8fafc;
+                font-size: 22px;
+                font-weight: 700;
+            }
+            #appSubtitle, #sidebarFooter {
+                color: #9fb0c3;
+            }
+            #categoryList {
+                background: transparent;
+                border: none;
+                color: #d7dee8;
+                outline: 0;
+            }
+            #categoryList::item {
+                border-radius: 6px;
+                margin: 3px 0;
+                padding: 10px 12px;
+            }
+            #categoryList::item:selected {
+                background: #2f80ed;
+                color: white;
+            }
+            #categoryList::item:hover {
+                background: #334155;
+            }
+            #content {
+                background: #f4f6f8;
+            }
+            #header, #toolCard {
+                background: white;
+                border: 1px solid #d8dee7;
+                border-radius: 8px;
+            }
+            #pageTitle {
+                color: #1f2328;
+                font-size: 24px;
+                font-weight: 700;
+            }
+            #pageSummary, #cardDescription, #cardStatus {
+                color: #5d6778;
+            }
+            #cardTitle {
+                color: #1f2328;
+                font-size: 16px;
+                font-weight: 700;
+            }
+            #categoryBadge {
+                background: #e8f1ff;
+                color: #1d5fbf;
+                border-radius: 6px;
+                padding: 4px 8px;
+                font-size: 12px;
+            }
+            QPushButton {
+                border-radius: 6px;
+                padding: 7px 14px;
+                font-weight: 600;
+            }
+            #launchButton {
+                background: #2f80ed;
+                color: white;
+                border: 1px solid #2f80ed;
+            }
+            #launchButton:hover {
+                background: #1f6fd1;
+            }
+            #secondaryButton {
+                background: #f8fafc;
+                color: #1f2328;
+                border: 1px solid #cbd5e1;
+            }
+            QStatusBar {
+                background: #ffffff;
+                color: #5d6778;
+                border-top: 1px solid #d8dee7;
+            }
             """
         )
 
