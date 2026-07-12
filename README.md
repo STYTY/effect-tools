@@ -40,7 +40,8 @@ Build the Windows executable. This script always runs validation before PyInstal
 python scripts/build_exe.py
 ```
 
-The build script always runs validation first. If validation fails, PyInstaller will not run.
+The build script always runs validation first. If validation fails, PyInstaller
+will not run.
 
 The build assembles a runnable folder at `release/effect-tools`.
 
@@ -55,6 +56,8 @@ release/effect-tools/
         mkfs.erofs.exe
         cygwin1.dll
         *.dll
+    reminder/
+      reminder-tool.exe
 ```
 
 The main executable is also written to `dist/effect-tools.exe`.
@@ -62,25 +65,33 @@ The EROFS parser executable is also written to `tools/erofs_parser/dist/erofs-pa
 
 For the EROFS parser, place `fsck.erofs.exe` or `fsck.erofs` and `cygwin.dll` or `cygwin1.dll` next to `erofs-parser.exe`, or in `tools/erofs_parser/bin` during development. The parser runs `fsck.erofs --extract=<output_dir> <image.img>`.
 
-When an IMG file is selected, the output folder defaults to a sibling folder named after the image stem with `_output` appended. For example, `system.img` extracts to `system_output`.
+When an IMG file is selected, the output folder defaults to a sibling folder
+named after the image stem with `_output` appended. For example,
+`system.img` extracts to `system_output`.
 
 ## Dependency freeze
 
-`requirements.txt` is generated from the working build environment and pins the Python packages used for validation and PyInstaller packaging. Reinstalling from this file avoids resolving newer dependency versions during future builds.
+`requirements.txt` is generated from the working build environment and pins the
+Python packages used for validation and PyInstaller packaging. Reinstalling from
+this file avoids resolving newer dependency versions during future builds.
 
 ## Current scope
 
 Current tool:
 
 - File Parsing / EROFS Parser: launches a standalone PySide6 tool for extracting EROFS IMG files through `fsck.erofs`.
+- Reminders / Reminder Tool: schedules quiet reminders that flash the tray icon and can be woken with double Ctrl.
 
 ## Licensing and commercial use
 
 The effect-tools application code is MIT licensed and can be used commercially.
 
-The bundled EROFS extraction runtime contains third-party open source components:
+The bundled EROFS extraction runtime contains third-party open source
+components:
 
 - `fsck.erofs.exe` from `erofs-utils-cygwin`, GPL-2.0 family
 - `cygwin1.dll` and related Cygwin runtime DLLs, GPL/LGPL/Cygwin runtime terms
 
-Commercial use and paid distribution are allowed by these licenses, but redistribution must keep the notices/license texts and satisfy GPL/LGPL source and redistribution obligations. See `THIRD_PARTY_NOTICES.md` and `licenses/`.
+Commercial use and paid distribution are allowed by these licenses, but
+redistribution must keep the notices/license texts and satisfy GPL/LGPL source
+and redistribution obligations. See `THIRD_PARTY_NOTICES.md` and `licenses/`.
