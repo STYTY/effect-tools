@@ -12,7 +12,7 @@ class ToolItem:
     status: str = "Ready"
 
 
-CATEGORIES = ("All", "File Parsing")
+CATEGORIES = ("All", "File Parsing", "Reminders")
 
 TOOLS: tuple[ToolItem, ...] = (
     ToolItem(
@@ -20,6 +20,12 @@ TOOLS: tuple[ToolItem, ...] = (
         "Extract EROFS IMG files with fsck.erofs and cygwin.dll.",
         "File Parsing",
         "tools/erofs_parser/erofs-parser.exe",
+    ),
+    ToolItem(
+        "Reminder Tool",
+        "Schedule quiet tray reminders with flashing icon alerts and double-Ctrl wake.",
+        "Reminders",
+        "tools/reminder/reminder-tool.exe",
     ),
 )
 
