@@ -1,0 +1,1 @@
+"""Standalone reminder tool."""
