@@ -9,6 +9,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ENTRYPOINT = ROOT / "src" / "effect_tools" / "__main__.py"
 EROFS_TOOL = ROOT / "tools" / "erofs_parser"
+REMINDER_TOOL = ROOT / "tools" / "reminder"
 RELEASE_DIR = ROOT / "release" / "effect-tools"
 
 
@@ -20,6 +21,7 @@ def run(command: list[str]) -> None:
 def main() -> int:
     run([sys.executable, "scripts/validate.py"])
     run([sys.executable, "tools/erofs_parser/build_exe.py"])
+    run([sys.executable, "tools/reminder/build_exe.py"])
     run(
         [
             sys.executable,
@@ -38,6 +40,7 @@ def main() -> int:
     )
     print(f"Built {ROOT / 'dist' / 'effect-tools.exe'}")
     print(f"Built {EROFS_TOOL / 'dist' / 'erofs-parser.exe'}")
+    print(f"Built {REMINDER_TOOL / 'dist' / 'reminder-tool.exe'}")
     assemble_release()
     return 0
 
@@ -46,11 +49,16 @@ def assemble_release() -> None:
     if RELEASE_DIR.exists():
         shutil.rmtree(RELEASE_DIR)
     (RELEASE_DIR / "tools" / "erofs_parser").mkdir(parents=True)
+    (RELEASE_DIR / "tools" / "reminder").mkdir(parents=True)
 
     shutil.copy2(ROOT / "dist" / "effect-tools.exe", RELEASE_DIR / "effect-tools.exe")
     shutil.copy2(
         EROFS_TOOL / "dist" / "erofs-parser.exe",
         RELEASE_DIR / "tools" / "erofs_parser" / "erofs-parser.exe",
+    )
+    shutil.copy2(
+        REMINDER_TOOL / "dist" / "reminder-tool.exe",
+        RELEASE_DIR / "tools" / "reminder" / "reminder-tool.exe",
     )
 
     source_bin = EROFS_TOOL / "dist" / "bin"
