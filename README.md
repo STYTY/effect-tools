@@ -63,6 +63,16 @@ release/effect-tools/
 The main executable is also written to `dist/effect-tools.exe`.
 The EROFS parser executable is also written to `tools/erofs_parser/dist/erofs-parser.exe`.
 
+To build the Windows installer after assembling the release folder, install
+NSIS and run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_installer.ps1
+```
+
+The installer is written to `installer/output/effect-tools-setup.exe` and adds
+Start menu and optional desktop shortcuts plus a standard Windows uninstaller.
+
 ## Continuous integration and releases
 
 Pull requests targeting `main`, pushes to `main`, and manual runs start the
@@ -72,8 +82,9 @@ downloads the fixed EROFS runtime version documented below, then runs
 
 After `Main Branch CI` succeeds for a commit pushed to `main`, the separate
 `Build and Release` workflow checks out that exact validated commit, builds the
-Windows release, compresses `release/effect-tools`, and publishes the archive as
-a GitHub Release. The release workflow can also be started manually when needed.
+Windows release and NSIS installer, and publishes the installer with its
+SHA-256 checksum as a GitHub Release. The release workflow can also be started
+manually when needed.
 
 For the EROFS parser, place `fsck.erofs.exe` or `fsck.erofs` and `cygwin.dll` or `cygwin1.dll` next to `erofs-parser.exe`, or in `tools/erofs_parser/bin` during development. The parser runs `fsck.erofs --extract=<output_dir> <image.img>`.
 
@@ -92,7 +103,9 @@ this file avoids resolving newer dependency versions during future builds.
 Current tool:
 
 - File Parsing / EROFS Parser: launches a standalone PySide6 tool for extracting EROFS IMG files through `fsck.erofs`.
-- Reminders / Reminder Tool: schedules quiet reminders that flash the tray icon and can be woken with double Ctrl.
+- Reminders / Reminder Tool: persists multiple reminders, supports individual
+  completion, reopening, and deletion, flashes the tray icon when due, and can
+  be exited from either the window or tray menu.
 
 ## Licensing and commercial use
 

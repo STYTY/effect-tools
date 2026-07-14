@@ -61,24 +61,35 @@ jobs:
       - name: Validate and build
         run: python scripts/build_exe.py
 
-      - name: Prepare release metadata and archive
+      - name: Install NSIS
+        run: choco install nsis --no-progress --yes
+
+      - name: Build Windows installer
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_installer.ps1
+
+      - name: Prepare release metadata
         shell: pwsh
         run: |
           $sha = "${{ github.event.workflow_run.head_sha || github.sha }}"
           $shortSha = $sha.Substring(0, 7)
           $tag = "main-${{ github.run_number }}-$shortSha"
-          $archive = "effect-tools-windows-$shortSha.zip"
-          Compress-Archive -Path "release/effect-tools/*" -DestinationPath $archive
+          $installer = "installer/output/effect-tools-setup.exe"
+          $checksum = "$installer.sha256"
+          $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
+          "$hash  effect-tools-setup.exe" | Set-Content -Encoding ascii $checksum
           "RELEASE_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "RELEASE_ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_INSTALLER=$installer" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_CHECKSUM=$checksum" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Publish GitHub release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:RELEASE_TAG $env:RELEASE_ARCHIVE `
+          gh release create $env:RELEASE_TAG `
+            $env:RELEASE_INSTALLER `
+            $env:RELEASE_CHECKSUM `
             --target $env:RELEASE_SHA `
             --title "effect-tools $env:RELEASE_TAG" `
             --generate-notes

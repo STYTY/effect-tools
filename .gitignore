@@ -45,3 +45,4 @@ Thumbs.db
 /tools/erofs_parser/vendor/
 /tools/erofs_parser/bin/
 /release/
+/installer/output/
