@@ -1,0 +1,84 @@
+name: Build and Release
+
+on:
+  workflow_run:
+    workflows:
+      - Main Branch CI
+    types:
+      - completed
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.workflow_run.head_sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build Windows release
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main')
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out validated commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install -e .
+
+      - name: Download EROFS runtime
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $bin = "tools/erofs_parser/bin"
+          $asset = "erofs-utils_affggh_cygwin64_withlzma_dynamic.zip"
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          gh release download 1.4-dirty `
+            --repo affggh/erofs-utils-cygwin `
+            --pattern $asset `
+            --dir $bin
+          Expand-Archive -LiteralPath "$bin/$asset" -DestinationPath $bin
+          Remove-Item -LiteralPath "$bin/$asset"
+
+      - name: Validate and build
+        run: python scripts/build_exe.py
+
+      - name: Prepare release metadata and archive
+        shell: pwsh
+        run: |
+          $sha = "${{ github.event.workflow_run.head_sha || github.sha }}"
+          $shortSha = $sha.Substring(0, 7)
+          $tag = "main-${{ github.run_number }}-$shortSha"
+          $archive = "effect-tools-windows-$shortSha.zip"
+          Compress-Archive -Path "release/effect-tools/*" -DestinationPath $archive
+          "RELEASE_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:RELEASE_TAG $env:RELEASE_ARCHIVE `
+            --target $env:RELEASE_SHA `
+            --title "effect-tools $env:RELEASE_TAG" `
+            --generate-notes

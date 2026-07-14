@@ -63,6 +63,18 @@ release/effect-tools/
 The main executable is also written to `dist/effect-tools.exe`.
 The EROFS parser executable is also written to `tools/erofs_parser/dist/erofs-parser.exe`.
 
+## Continuous integration and releases
+
+Pull requests targeting `main`, pushes to `main`, and manual runs start the
+`Main Branch CI` workflow on Windows. It installs the pinned dependencies and
+downloads the fixed EROFS runtime version documented below, then runs
+`python scripts/validate.py`.
+
+After `Main Branch CI` succeeds for a commit pushed to `main`, the separate
+`Build and Release` workflow checks out that exact validated commit, builds the
+Windows release, compresses `release/effect-tools`, and publishes the archive as
+a GitHub Release. The release workflow can also be started manually when needed.
+
 For the EROFS parser, place `fsck.erofs.exe` or `fsck.erofs` and `cygwin.dll` or `cygwin1.dll` next to `erofs-parser.exe`, or in `tools/erofs_parser/bin` during development. The parser runs `fsck.erofs --extract=<output_dir> <image.img>`.
 
 When an IMG file is selected, the output folder defaults to a sibling folder

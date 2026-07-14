@@ -43,4 +43,5 @@ Thumbs.db
 
 # Download cache
 /tools/erofs_parser/vendor/
+/tools/erofs_parser/bin/
 /release/
