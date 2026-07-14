@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import sys
 from datetime import datetime
+from pathlib import Path
 
-from PySide6.QtCore import QDateTime, QTimer, Qt
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QDateTime, QStandardPaths, QTimer, Qt
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QDateTimeEdit,
@@ -15,26 +17,38 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QPushButton,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
-from reminder_tool.core import Reminder, due_reminders, next_reminder, reminder_preview
+from reminder_tool.core import (
+    Reminder,
+    due_reminders,
+    next_reminder,
+    reminder_preview,
+    reminders_from_data,
+    reminders_to_data,
+    remove_reminder,
+    set_reminder_triggered,
+)
 
 
 VK_CONTROL = 0x11
 
 
 class ReminderWindow(QMainWindow):
-    def __init__(self) -> None:
+    def __init__(self, storage_path: Path | None = None) -> None:
         super().__init__()
-        self.reminders: list[Reminder] = []
+        self.storage_path = storage_path or self._default_storage_path()
+        self.reminders = self._load_reminders()
         self.active_alerts: list[Reminder] = []
         self.flash_on = False
         self.ctrl_down = False
         self.last_ctrl_press_ms = 0.0
+        self.quitting = False
 
         self.setWindowTitle("Reminder Tool")
         self.setMinimumSize(640, 460)
@@ -67,7 +81,9 @@ class ReminderWindow(QMainWindow):
 
         title = QLabel("Reminder Tool")
         title.setObjectName("title")
-        subtitle = QLabel("Quiet reminders live in the tray. Double-tap Ctrl to wake this window.")
+        subtitle = QLabel(
+            "Use Hide to Tray for background reminders. Closing the window exits."
+        )
         subtitle.setObjectName("subtitle")
 
         self.time_input = QDateTimeEdit()
@@ -85,8 +101,21 @@ class ReminderWindow(QMainWindow):
         stop_button = QPushButton("Stop Flash")
         stop_button.clicked.connect(self._stop_alerting)
 
+        done_button = QPushButton("Mark Done")
+        done_button.clicked.connect(lambda: self._set_selected_triggered(True))
+
+        reopen_button = QPushButton("Reopen")
+        reopen_button.clicked.connect(lambda: self._set_selected_triggered(False))
+
+        delete_button = QPushButton("Delete")
+        delete_button.setObjectName("dangerButton")
+        delete_button.clicked.connect(self._delete_selected_reminder)
+
         hide_button = QPushButton("Hide to Tray")
         hide_button.clicked.connect(self.hide)
+
+        exit_button = QPushButton("Exit")
+        exit_button.clicked.connect(self._quit_application)
 
         form_row = QHBoxLayout()
         form_row.addWidget(self.time_input)
@@ -94,9 +123,13 @@ class ReminderWindow(QMainWindow):
         form_row.addWidget(add_button)
 
         action_row = QHBoxLayout()
+        action_row.addWidget(done_button)
+        action_row.addWidget(reopen_button)
+        action_row.addWidget(delete_button)
         action_row.addStretch()
         action_row.addWidget(stop_button)
         action_row.addWidget(hide_button)
+        action_row.addWidget(exit_button)
 
         self.reminder_list = QListWidget()
 
@@ -111,6 +144,19 @@ class ReminderWindow(QMainWindow):
         self.tray = QSystemTrayIcon(self.normal_icon, self)
         self.tray.setToolTip("No active reminder")
         self.tray.activated.connect(self._tray_activated)
+
+        tray_menu = QMenu(self)
+        show_action = QAction("Show Reminder Tool", self)
+        show_action.triggered.connect(self._wake)
+        stop_action = QAction("Stop Flash", self)
+        stop_action.triggered.connect(self._stop_alerting)
+        quit_action = QAction("Exit", self)
+        quit_action.triggered.connect(self._quit_application)
+        tray_menu.addAction(show_action)
+        tray_menu.addAction(stop_action)
+        tray_menu.addSeparator()
+        tray_menu.addAction(quit_action)
+        self.tray.setContextMenu(tray_menu)
         self.tray.show()
 
     def _add_reminder(self) -> None:
@@ -125,6 +171,7 @@ class ReminderWindow(QMainWindow):
             )
         )
         self.content_input.clear()
+        self._save_reminders()
         self._refresh_list()
         self._refresh_tray_tooltip()
 
@@ -134,11 +181,17 @@ class ReminderWindow(QMainWindow):
             return
 
         for reminder in due:
-            index = self.reminders.index(reminder)
-            triggered = Reminder(reminder.due_at, reminder.content, True)
-            self.reminders[index] = triggered
+            self.reminders = set_reminder_triggered(
+                self.reminders, reminder.reminder_id, True
+            )
+            triggered = next(
+                item
+                for item in self.reminders
+                if item.reminder_id == reminder.reminder_id
+            )
             self.active_alerts.append(triggered)
 
+        self._save_reminders()
         self._start_alerting()
         self._refresh_list()
         self._refresh_tray_tooltip()
@@ -160,8 +213,50 @@ class ReminderWindow(QMainWindow):
     def _refresh_list(self) -> None:
         self.reminder_list.clear()
         for reminder in sorted(self.reminders, key=lambda item: item.due_at):
-            prefix = "Done" if reminder.triggered else "Next"
-            self.reminder_list.addItem(QListWidgetItem(f"{prefix} | {reminder_preview(reminder)}"))
+            prefix = "Done" if reminder.triggered else "Pending"
+            item = QListWidgetItem(f"{prefix} | {reminder_preview(reminder)}")
+            item.setData(Qt.ItemDataRole.UserRole, reminder.reminder_id)
+            self.reminder_list.addItem(item)
+
+    def _selected_reminder_id(self) -> str | None:
+        item = self.reminder_list.currentItem()
+        if item is None:
+            return None
+        reminder_id = item.data(Qt.ItemDataRole.UserRole)
+        return str(reminder_id) if reminder_id else None
+
+    def _set_selected_triggered(self, triggered: bool) -> None:
+        reminder_id = self._selected_reminder_id()
+        if reminder_id is None:
+            return
+        self.reminders = set_reminder_triggered(
+            self.reminders, reminder_id, triggered
+        )
+        self.active_alerts = [
+            reminder
+            for reminder in self.active_alerts
+            if reminder.reminder_id != reminder_id
+        ]
+        self._finish_alerting_if_idle()
+        self._save_reminders()
+        self._refresh_list()
+        self._refresh_tray_tooltip()
+
+    def _delete_selected_reminder(self) -> None:
+        reminder_id = self._selected_reminder_id()
+        if reminder_id is None:
+            return
+        self.reminders = remove_reminder(self.reminders, reminder_id)
+        self.active_alerts = remove_reminder(self.active_alerts, reminder_id)
+        self._finish_alerting_if_idle()
+        self._save_reminders()
+        self._refresh_list()
+        self._refresh_tray_tooltip()
+
+    def _finish_alerting_if_idle(self) -> None:
+        if not self.active_alerts:
+            self.flash_timer.stop()
+            self.tray.setIcon(self.normal_icon)
 
     def _refresh_tray_tooltip(self) -> None:
         if self.active_alerts:
@@ -190,9 +285,46 @@ class ReminderWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _quit_application(self) -> None:
+        self.quitting = True
+        self._save_reminders()
+        self.tray.hide()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    @staticmethod
+    def _default_storage_path() -> Path:
+        data_dir = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.AppDataLocation
+        )
+        return Path(data_dir) / "reminders.json"
+
+    def _load_reminders(self) -> list[Reminder]:
+        if not self.storage_path.exists():
+            return []
+        try:
+            data = json.loads(self.storage_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        return reminders_from_data(data)
+
+    def _save_reminders(self) -> None:
+        try:
+            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary_path = self.storage_path.with_suffix(".tmp")
+            temporary_path.write_text(
+                json.dumps(reminders_to_data(self.reminders), indent=2),
+                encoding="utf-8",
+            )
+            temporary_path.replace(self.storage_path)
+        except OSError:
+            return
+
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
-        event.ignore()
-        self.hide()
+        if not self.quitting:
+            self._quit_application()
+        event.accept()
 
     def _make_icon(self, color: str) -> QIcon:
         pixmap = QPixmap(64, 64)
@@ -230,12 +362,18 @@ class ReminderWindow(QMainWindow):
                 color: white;
                 border: 1px solid #2f80ed;
             }
+            #dangerButton {
+                color: #b42318;
+                border: 1px solid #f0b4ad;
+            }
             """
         )
 
 
 def main() -> int:
     app = QApplication(sys.argv)
+    app.setOrganizationName("STYTY")
+    app.setApplicationName("effect-tools-reminder")
     app.setQuitOnLastWindowClosed(False)
     window = ReminderWindow()
     window.show()
