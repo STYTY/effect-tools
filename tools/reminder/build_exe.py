@@ -8,6 +8,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent
 PROJECT_ROOT = ROOT.parents[1]
 ENTRYPOINT = ROOT / "reminder_tool" / "__main__.py"
+ICON = PROJECT_ROOT / "assets" / "icons" / "reminder-tool.ico"
 
 
 def run(command: list[str]) -> None:
@@ -35,6 +36,8 @@ def main() -> int:
             str(ROOT),
             "--paths",
             str(ROOT),
+            "--icon",
+            str(ICON),
             str(ENTRYPOINT),
         ]
     )

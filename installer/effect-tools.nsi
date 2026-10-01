@@ -7,13 +7,26 @@ Unicode true
 !define PUBLISHER "STYTY"
 
 Name "${APPNAME}"
-OutFile "output\effect-tools-setup.exe"
+; Two builds share this script. Without BUNDLEMODEL the installer stays small and the semantic
+; model is fetched on first use; with it the ONNX model ships inside the payload so the
+; knowledge base works on a machine that has no internet access at all.
+!ifdef BUNDLEMODEL
+  OutFile "output\effect-tools-setup-with-model.exe"
+!else
+  OutFile "output\effect-tools-setup.exe"
+!endif
 InstallDir "$PROGRAMFILES64\effect-tools"
 InstallDirRegKey HKLM "Software\${PUBLISHER}\${APPNAME}" "InstallDir"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
+
+; Icon paths are relative to this file: build_installer.ps1 does
+; Push-Location installer before calling makensis.
+Icon "..\assets\icons\effect-tools.ico"
+!define MUI_ICON "..\assets\icons\effect-tools.ico"
+!define MUI_UNICON "..\assets\icons\effect-tools.ico"
 
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\effect-tools.exe"

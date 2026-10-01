@@ -100,12 +100,41 @@ this file avoids resolving newer dependency versions during future builds.
 
 ## Current scope
 
-Current tool:
+Current tools:
 
 - File Parsing / EROFS Parser: launches a standalone PySide6 tool for extracting EROFS IMG files through `fsck.erofs`.
 - Reminders / Reminder Tool: persists multiple reminders, supports individual
   completion, reopening, and deletion, flashes the tray icon when due, and can
   be exited from either the window or tray menu.
+- Knowledge / Knowledge Base: indexes Markdown into a local SQLite database and searches
+  it by keyword or meaning. Imports are incremental — unchanged files are skipped
+  entirely, an edited file only rewrites the paragraphs that changed, and a renamed file
+  is recognised as a move instead of a delete plus insert.
+
+## Knowledge Base
+
+Import `.md` / `.markdown` files or whole folders and search them. Everything runs locally:
+the text index is SQLite FTS5 and the embedding model is executed in-process by
+onnxruntime, so no document text leaves the machine. Documents are chunked along Markdown
+structure (code fences, tables and lists are never split) and every hit reports its file and
+line number.
+
+The database defaults to `%LOCALAPPDATA%\effect-tools\knowledge.db` and can be changed from
+the toolbar. The embedding model is downloaded once into the model directory (pick it with
+the "模型目录…" button); afterwards the tool works fully offline. Only models whose license
+permits commercial use are selectable, and their licenses plus those of all dependencies are
+listed in `THIRD_PARTY_NOTICES.md`.
+
+A headless interface exists for scripting and bulk imports:
+
+```powershell
+$env:PYTHONPATH = "tools\knowledge_base"
+python -m knowledge_base.cli import D:\docs
+python -m knowledge_base.cli search "增量同步" --mode hybrid
+python -m knowledge_base.cli stats
+```
+
+Re-importing an unchanged tree performs no database writes at all.
 
 ## Licensing and commercial use
 

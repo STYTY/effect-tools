@@ -10,6 +10,7 @@ ROOT = pathlib.Path(__file__).resolve().parent
 PROJECT_ROOT = ROOT.parents[1]
 ENTRYPOINT = ROOT / "erofs_parser" / "__main__.py"
 BIN_DIR = ROOT / "bin"
+ICON = PROJECT_ROOT / "assets" / "icons" / "erofs-parser.ico"
 
 
 def run(command: list[str]) -> None:
@@ -37,6 +38,8 @@ def main() -> int:
             str(ROOT),
             "--paths",
             str(ROOT),
+            "--icon",
+            str(ICON),
             str(ENTRYPOINT),
         ]
     )
