@@ -84,6 +84,10 @@ LIGHT_OPS = {
     "list_facets",
     "list_suggestions",
     "agent_status",
+    "agent_queue",
+    "export_agent_tasks",
+    "collect_agent_results",
+    "set_agent_queue",
     "recent_documents",
     "mark_viewed",
     "search",
@@ -556,6 +560,132 @@ class BackendService:
             "method": method,
             "seeded": len(collection_vectors),
         }
+
+    # -------------------------------------------------- agent inbox (no CLI)
+
+    def _queue_base(self) -> Path | None:
+        configured = self.db.get_meta("agent_queue")
+        return Path(configured) if configured else None
+
+    def _scoped_documents(self, collection_id: object):
+        documents = self.db.all_documents()
+        if collection_id in (None, 0, "", "0"):
+            return documents
+        allowed = set(self.db.document_ids_in_collections(self.db.collection_subtree_ids(int(collection_id))))
+        return [document for document in documents if document.id in allowed]
+
+    def _op_export_agent_tasks(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        """Write task packages for the file-inbox protocol.
+
+        Nothing here depends on how the agent is invoked: the package contains one file per
+        document plus a README that names the exact path to write results to.
+        """
+        from knowledge_base import agent
+
+        documents = self._scoped_documents(args.get("collection_id"))
+        batch = max(int(args.get("batch") or 8), 1)
+        labels = [row.name for row in self.db.list_collections()]
+        texts: list[dict] = []
+        for index, document in enumerate(documents, start=1):
+            if cancel.is_set():
+                break
+            progress(index, len(documents), f"导出 {Path(document.rel_path).name}")
+            try:
+                text = Path(document.abs_path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            texts.append({"id": document.id, "text": text})
+
+        created: list[dict] = []
+        for start in range(0, len(texts), batch):
+            if cancel.is_set():
+                break
+            created.append(
+                agent.export_task(self._queue_base(), documents=texts[start : start + batch], labels=labels)
+            )
+        return {
+            "tasks": created,
+            "documents": sum(len(item["documents"]) for item in created),
+            "queue": str(agent.queue_root(self._queue_base())),
+        }
+
+    def _op_agent_queue(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        from knowledge_base import agent
+
+        tasks = agent.pending_tasks(self._queue_base())
+        pending = []
+        for folder in tasks:
+            entries, reason = agent.read_results(folder)
+            pending.append({"task": folder.name, "ready": bool(entries), "note": reason if not entries else ""})
+        return {
+            "root": str(agent.queue_root(self._queue_base())),
+            "pending": pending,
+            "pending_count": len(tasks),
+            "ready_count": sum(1 for item in pending if item["ready"]),
+            "help": agent.result_scanner_snippet(),
+        }
+
+    def _op_collect_agent_results(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        """Absorb whatever agents wrote, then archive each task under ``processed/``.
+
+        Idempotent by construction: a task is moved once its results are merged, so running this
+        on every start-up cannot apply the same facets twice.
+        """
+        from knowledge_base import agent
+
+        base = self._queue_base()
+        labels = [row.name for row in self.db.list_collections()]
+        tasks = agent.pending_tasks(base)
+        documents_merged = facets_merged = archived = 0
+        skipped: list[str] = []
+
+        for index, folder in enumerate(tasks, start=1):
+            if cancel.is_set():
+                break
+            entries, reason = agent.read_results(folder)
+            if not entries:
+                skipped.append(reason or folder.name)
+                continue
+            progress(index, len(tasks), f"吸收 {folder.name}")
+            for entry in entries:
+                try:
+                    document_id = int(entry.get("id"))
+                except (TypeError, ValueError):
+                    continue
+                chunks = self.db.chunks_for_document(document_id)
+                if not chunks:
+                    continue
+                fresh_rows = agent.normalize(entry, labels)["facets"]
+                if not fresh_rows:
+                    continue
+                target = chunks[0].id
+                existing = [tuple(row) for row in self.db.facets_for_chunk(target)]
+                known = {item[:2] for item in existing}
+                fresh = [row for row in fresh_rows if row[:2] not in known]
+                if fresh:
+                    self.db.replace_facets(target, document_id, [*existing, *fresh])
+                    facets_merged += len(fresh)
+                    documents_merged += 1
+            destination = agent.queue_root(base) / agent.PROCESSED_DIRNAME / folder.name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.exists():
+                shutil.rmtree(destination, ignore_errors=True)
+            shutil.move(str(folder), str(destination))
+            archived += 1
+        return {
+            "documents": documents_merged,
+            "facets": facets_merged,
+            "tasks": archived,
+            "skipped": skipped,
+            "queue": str(agent.queue_root(base)),
+        }
+
+    def _op_set_agent_queue(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        path = str(args.get("path") or "").strip()
+        self.db.set_meta("agent_queue", path)
+        info = self._op_agent_queue({}, progress, cancel)
+        info["configured"] = path
+        return info
 
     # --------------------------------------------------------------- browsing
 

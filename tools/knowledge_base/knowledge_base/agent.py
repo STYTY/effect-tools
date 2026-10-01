@@ -355,10 +355,194 @@ def status(explicit: str | None = None) -> dict:
 
 def describe_contract() -> str:
     return (
-        "OpenCode：opencode -p {prompt} -f json -q（推荐，输出 {\"response\": \"...\"} 会被自动拆包）\n"
-        "其他 agent：把 {prompt} 放在命令里作为提示词参数；不写 {prompt} 时改为把 JSON 请求写到标准输入。\n"
-        "要求：命令最后把 JSON 输出到标准输出，形如 "
-        '{"documents":[{"id":1,"summary":"…","tags":["…"],"entities":[{"label":"…","value":"…"}],'
-        '"labels":[{"label":"运维","score":0.9}]}]}\n'
-        "程序会自动忽略日志与代码围栏，只挑出 JSON。"
+        "首选方式（文件收件箱，不依赖任何 CLI 参数）：\n"
+        "  程序把任务写成目录，agent 按目录里的 README.md 处理，把结果写到同目录的 out/result.json，\n"
+        "  程序下次运行时自动吸收。OpenCode 改命令行也不影响，人手写 JSON 也行。\n"
+        "命令方式（可选，方便一键跑）：opencode -p {prompt} -f json -q ／ 其他 CLI 用 {prompt} 占位。\n"
+        "结果格式：{\"documents\":[{\"id\":1,\"summary\":\"…\",\"tags\":[\"…\"],"
+        "\"entities\":[{\"label\":\"…\",\"value\":\"…\"}],\"labels\":[{\"label\":\"运维\",\"score\":0.9}]}]}"
+    )
+
+
+# ------------------------------------------------------- file inbox protocol
+
+
+QUEUE_DIRNAME = "agent-queue"
+RESULT_DIRNAME = "out"
+RESULT_FILENAME = "result.json"
+PROCESSED_DIRNAME = "processed"
+PENDING_DIRNAME = "pending"
+
+
+def queue_root(base: Path | None = None) -> Path:
+    """Where task packages live: user data by default, never the install directory."""
+    if base is not None:
+        return Path(base)
+    configured = os.environ.get("KB_AGENT_QUEUE")
+    if configured:
+        return Path(configured)
+    local = os.environ.get("LOCALAPPDATA")
+    root = Path(local) if local else Path.home() / ".effect-tools"
+    return root / "effect-tools" / QUEUE_DIRNAME
+
+
+def task_id() -> str:
+    return time.strftime("task-%Y%m%d-%H%M%S") + f"-{os.getpid() % 10000:04d}"
+
+
+def _task_readme(task: str, labels: list[str], document_ids: list[int], output: Path) -> str:
+    """Instructions an agent (or a person) can follow without knowing our code."""
+    return f"""# 知识库智能梳理任务 {task}
+
+你是本地知识库的归档助手。请阅读 `documents/` 里的每一篇 Markdown，然后**写出一个 JSON 文件**到：
+
+    {output}
+
+## 输出格式
+
+```json
+{{
+  "documents": [
+    {{
+      "id": 123,
+      "summary": "一句话摘要",
+      "tags": ["主题关键词", "另一个关键词"],
+      "entities": [{{"label": "系统", "value": "effect-tools"}}, {{"label": "版本", "value": "v1.2.0"}}],
+      "labels": [{{"label": "{labels[0] if labels else '分类名'}", "score": 0.9}}]
+    }}
+  ]
+}}
+```
+
+## 规则
+
+- `id` 必须使用输入文档的编号（目录里的文件名就是编号）：{", ".join(str(item) for item in document_ids[:12])}{" …" if len(document_ids) > 12 else ""}
+- `summary` 一句话；`tags` 3–6 个短关键词；`entities` 填具体事实（系统、版本、文件、日期、人名）
+- `labels` **只能从下面这个候选列表里选**，`score` 取 0–1：
+{chr(10).join("  - " + label for label in labels) if labels else "  （本次没有候选分类，可省略 labels 字段）"}
+- 填不出来的字段就省略，不要编造
+- 直接写 JSON 文件即可；也可以在 `{RESULT_DIRNAME}/` 下按文档编号分别写 `<id>.json`（程序两种都接受）
+
+## 怎么执行
+
+用你手上任何工具都行，例如：
+
+```
+opencode            # 然后在会话里说：读取 {Path(output).parent.parent} 的任务并按要求写出结果
+```
+
+程序不知道也不需要知道你用了什么命令，它只读取 `{RESULT_FILENAME}`。
+"""
+
+
+def export_task(
+    base: Path | None = None,
+    *,
+    documents: list[dict],
+    labels: list[str] | None = None,
+    identifier: str | None = None,
+) -> dict:
+    """Write one task package and return where it went.
+
+    Layout::
+
+        pending/<task>/README.md          instructions, including the exact output path
+        pending/<task>/task.json          machine-readable metadata
+        pending/<task>/documents/<id>.md  one file per document
+        pending/<task>/out/               the agent writes result.json here
+    """
+    root = queue_root(base)
+    task = identifier or task_id()
+    folder = root / PENDING_DIRNAME / task
+    documents_dir = folder / "documents"
+    output_dir = folder / RESULT_DIRNAME
+    documents_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    labels = [label for label in (labels or []) if label]
+    written: list[int] = []
+    for document in documents:
+        try:
+            identifier_int = int(document.get("id"))
+        except (TypeError, ValueError):
+            continue
+        text = str(document.get("text") or "")
+        (documents_dir / f"{identifier_int}.md").write_text(text, encoding="utf-8")
+        written.append(identifier_int)
+
+    (folder / "README.md").write_text(
+        _task_readme(task, labels, written, output_dir / RESULT_FILENAME), encoding="utf-8"
+    )
+    (folder / "task.json").write_text(
+        json.dumps(
+            {
+                "task": task,
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "labels": labels,
+                "document_ids": written,
+                "output": str((output_dir / RESULT_FILENAME).resolve()),
+                "schema": RESPONSE_SCHEMA,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return {"task": task, "folder": str(folder), "output": str(output_dir / RESULT_FILENAME), "documents": written}
+
+
+def pending_tasks(base: Path | None = None) -> list[Path]:
+    root = queue_root(base) / PENDING_DIRNAME
+    if not root.exists():
+        return []
+    return sorted((item for item in root.iterdir() if item.is_dir()), key=lambda item: item.name)
+
+
+def read_results(task_folder: Path) -> tuple[list[dict], str]:
+    """Read a finished task's output.
+
+    Accepts one ``out/result.json`` (the documented shape) or one ``out/<id>.json`` per document,
+    which is what an agent naturally does when it processes files one by one.
+    """
+    output_dir = task_folder / RESULT_DIRNAME
+    combined: list[dict] = []
+    single = output_dir / RESULT_FILENAME
+    if single.exists():
+        parsed, reason = parse_response(single.read_text(encoding="utf-8", errors="replace"))
+        if parsed is None:
+            return [], f"{task_folder.name}: {reason}"
+        combined.extend(item for item in parsed.get("documents") or [] if isinstance(item, dict))
+    else:
+        for path in sorted(output_dir.glob("*.json")):
+            if path.name == RESULT_FILENAME:
+                continue
+            raw = _ANSI.sub("", path.read_text(encoding="utf-8", errors="replace")).strip()
+            # A per-document file holds one plain document object, so it is parsed directly
+            # rather than through parse_response (which expects the {"documents": [...]} shape).
+            try:
+                single_entry = json.loads(raw)
+            except ValueError:
+                single_entry = None
+            if isinstance(single_entry, dict):
+                if "documents" in single_entry:
+                    combined.extend(item for item in single_entry["documents"] or [] if isinstance(item, dict))
+                elif "id" in single_entry:
+                    combined.append(single_entry)
+                continue
+            parsed, _reason = parse_response(raw)
+            if parsed is not None:
+                combined.extend(item for item in parsed.get("documents") or [] if isinstance(item, dict))
+    if not combined:
+        return [], f"{task_folder.name}: 没有可用的结果文件"
+    return combined, ""
+
+
+def result_scanner_snippet() -> str:
+    """Shown in settings: what the queue looks like on disk."""
+    root = queue_root()
+    return (
+        f"任务目录：{root}\n"
+        f"  待处理：{root / PENDING_DIRNAME}\\<任务>\\  （agent 读 documents/，写 out/{RESULT_FILENAME}）\n"
+        f"  已吸收：{root / PROCESSED_DIRNAME}\\\n"
+        "程序启动、刷新或点击「吸收智能体结果」时扫描一次，吸收后任务移到 processed 作为审计记录。"
     )
