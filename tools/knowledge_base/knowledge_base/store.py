@@ -26,7 +26,7 @@ from typing import Iterable, Sequence
 
 from knowledge_base.textutil import to_grams
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(
@@ -121,6 +121,47 @@ CREATE TABLE IF NOT EXISTS document_collections(
   PRIMARY KEY (document_id, collection_id)
 );
 CREATE INDEX IF NOT EXISTS idx_doccol_collection ON document_collections(collection_id);
+
+-- v3: extracted facets, few-shot seeds and automatic filing suggestions.
+CREATE TABLE IF NOT EXISTS chunk_facets(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+  doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  dimension TEXT NOT NULL,
+  value TEXT NOT NULL,
+  score REAL NOT NULL DEFAULT 1.0,
+  source TEXT NOT NULL DEFAULT 'rule',
+  span_start INTEGER NOT NULL DEFAULT -1,
+  span_end INTEGER NOT NULL DEFAULT -1,
+  analyzed_at TEXT NOT NULL,
+  UNIQUE(chunk_id, dimension, value)
+);
+CREATE INDEX IF NOT EXISTS idx_facets_dimension ON chunk_facets(dimension, value);
+CREATE INDEX IF NOT EXISTS idx_facets_doc ON chunk_facets(doc_id);
+CREATE TABLE IF NOT EXISTS collection_seeds(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+  text TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(collection_id, text)
+);
+CREATE INDEX IF NOT EXISTS idx_seeds_collection ON collection_seeds(collection_id);
+CREATE TABLE IF NOT EXISTS filing_suggestions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+  score REAL NOT NULL,
+  method TEXT NOT NULL DEFAULT 'prototype',
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at TEXT NOT NULL,
+  UNIQUE(document_id, collection_id)
+);
+CREATE INDEX IF NOT EXISTS idx_suggestions_status ON filing_suggestions(status, score DESC);
+CREATE TABLE IF NOT EXISTS classifier_heads(
+  dimension TEXT PRIMARY KEY,
+  payload TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 """
 
 
@@ -249,11 +290,25 @@ class Database:
             stored = int(row["value"]) if row is not None else 0
             if stored < 2:
                 self._migrate_collections_v2_locked()
+            if stored < 3:
+                # v2 -> v3 only adds tables (declared above with IF NOT EXISTS) plus one column
+                # that older databases lack; nothing has to be copied, so the step is a no-op
+                # apart from making sure the analysis markers exist.
+                self._migrate_analysis_v3_locked()
             self._conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
             )
             self._conn.commit()
+
+    def _migrate_analysis_v3_locked(self) -> None:
+        """v2 -> v3: the analysis tables are new and empty.
+
+        Nothing needs copying: facets are recomputed from the documents, seeds are user input and
+        suggestions are derived. The step exists so an old database is stamped with the new
+        version only after its schema is in place.
+        """
+        self._conn.execute("DELETE FROM filing_suggestions WHERE status = 'stale'")
 
     def _migrate_collections_v2_locked(self) -> None:
         """v1 -> v2: give every existing source a ``kind='source'`` collection.
@@ -1050,6 +1105,205 @@ class Database:
             for row in rows
         }
         return [by_id[item] for item in wanted if item in by_id]
+
+    # ---------------------------------------------------------------- analysis
+
+    def replace_facets(self, chunk_id: int, doc_id: int, facets: Sequence[Sequence[object]]) -> int:
+        """Swap in the facets of one chunk. ``facets`` rows are (dimension, value, score, source, start, end)."""
+        stamp = utc_now()
+        with self._lock:
+            self._conn.execute("DELETE FROM chunk_facets WHERE chunk_id = ?", (int(chunk_id),))
+            self._conn.executemany(
+                """
+                INSERT OR IGNORE INTO chunk_facets
+                    (chunk_id, doc_id, dimension, value, score, source, span_start, span_end, analyzed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        int(chunk_id),
+                        int(doc_id),
+                        str(row[0]),
+                        str(row[1]),
+                        float(row[2]),
+                        str(row[3]),
+                        int(row[4]),
+                        int(row[5]),
+                        stamp,
+                    )
+                    for row in facets
+                ],
+            )
+            self._conn.commit()
+        return len(facets)
+
+    def analyzed_chunk_ids(self, model: str = "") -> set[int]:
+        """Chunks that already have facets, so an incremental run can skip them."""
+        rows = self.query("SELECT DISTINCT chunk_id FROM chunk_facets")
+        return {int(row["chunk_id"]) for row in rows}
+
+    def facets_for_chunk(self, chunk_id: int) -> list[sqlite3.Row]:
+        return self.query(
+            "SELECT dimension, value, score, source, span_start, span_end "
+            "FROM chunk_facets WHERE chunk_id = ? ORDER BY dimension, value",
+            (int(chunk_id),),
+        )
+
+    def facets_for_document(self, doc_id: int, *, limit: int = 200) -> list[sqlite3.Row]:
+        return self.query(
+            """
+            SELECT dimension, value, MAX(score) AS score, MIN(span_start) AS span_start, MIN(chunk_id) AS chunk_id
+              FROM chunk_facets WHERE doc_id = ?
+             GROUP BY dimension, value
+             ORDER BY dimension, value
+             LIMIT ?
+            """,
+            (int(doc_id), int(limit)),
+        )
+
+    def facet_dimension_counts(self) -> list[tuple[str, int, int]]:
+        """``(dimension, distinct values, documents)`` for the browsable dimension list."""
+        rows = self.query(
+            """
+            SELECT dimension, COUNT(DISTINCT value) AS values_count, COUNT(DISTINCT doc_id) AS docs
+              FROM chunk_facets GROUP BY dimension ORDER BY docs DESC, dimension
+            """
+        )
+        return [(row["dimension"], row["values_count"], row["docs"]) for row in rows]
+
+    def facet_value_counts(self, dimension: str, *, limit: int = 200) -> list[tuple[str, int]]:
+        rows = self.query(
+            """
+            SELECT value, COUNT(DISTINCT doc_id) AS docs FROM chunk_facets
+             WHERE dimension = ? GROUP BY value ORDER BY docs DESC, value LIMIT ?
+            """,
+            (str(dimension), int(limit)),
+        )
+        return [(row["value"], row["docs"]) for row in rows]
+
+    def document_ids_with_facet(self, dimension: str, value: str | None = None) -> list[int]:
+        if value:
+            rows = self.query(
+                "SELECT DISTINCT doc_id FROM chunk_facets WHERE dimension = ? AND value = ? ORDER BY doc_id",
+                (str(dimension), str(value)),
+            )
+        else:
+            rows = self.query(
+                "SELECT DISTINCT doc_id FROM chunk_facets WHERE dimension = ? ORDER BY doc_id",
+                (str(dimension),),
+            )
+        return [int(row["doc_id"]) for row in rows]
+
+    def clear_facets(self) -> int:
+        with self._lock:
+            cursor = self._conn.execute("DELETE FROM chunk_facets")
+            self._conn.commit()
+        return cursor.rowcount or 0
+
+    # seeds -----------------------------------------------------------------
+
+    def add_seed(self, collection_id: int, text: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO collection_seeds(collection_id, text, created_at) VALUES (?, ?, ?)",
+                (int(collection_id), str(text).strip(), utc_now()),
+            )
+            self._conn.commit()
+
+    def remove_seed(self, seed_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM collection_seeds WHERE id = ?", (int(seed_id),))
+            self._conn.commit()
+
+    def seeds_for_collection(self, collection_id: int) -> list[sqlite3.Row]:
+        return self.query(
+            "SELECT id, text, created_at FROM collection_seeds WHERE collection_id = ? ORDER BY id",
+            (int(collection_id),),
+        )
+
+    def all_seeds(self) -> dict[int, list[str]]:
+        rows = self.query("SELECT collection_id, text FROM collection_seeds ORDER BY collection_id, id")
+        grouped: dict[int, list[str]] = {}
+        for row in rows:
+            grouped.setdefault(int(row["collection_id"]), []).append(str(row["text"]))
+        return grouped
+
+    def seed_counts(self) -> dict[int, int]:
+        rows = self.query("SELECT collection_id, COUNT(*) AS total FROM collection_seeds GROUP BY collection_id")
+        return {int(row["collection_id"]): int(row["total"]) for row in rows}
+
+    # suggestions -----------------------------------------------------------
+
+    def record_suggestions(self, rows: Sequence[Sequence[object]], *, method: str = "prototype") -> int:
+        """Store filing suggestions as ``(document_id, collection_id, score)`` triples."""
+        stamp = utc_now()
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO filing_suggestions(document_id, collection_id, score, method, status, created_at)
+                VALUES (?, ?, ?, ?, 'pending', ?)
+                ON CONFLICT(document_id, collection_id) DO UPDATE SET
+                    score = excluded.score, method = excluded.method, created_at = excluded.created_at,
+                    status = CASE WHEN filing_suggestions.status = 'accepted' THEN 'accepted' ELSE 'pending' END
+                """,
+                [
+                    (int(row[0]), int(row[1]), float(row[2]), str(method), stamp)
+                    for row in rows
+                ],
+            )
+            self._conn.commit()
+        return len(rows)
+
+    def list_suggestions(self, *, status: str = "pending", limit: int = 500) -> list[sqlite3.Row]:
+        return self.query(
+            """
+            SELECT s.id, s.document_id, s.collection_id, s.score, s.method, s.status,
+                   d.title, d.rel_path, c.name AS collection_name
+              FROM filing_suggestions s
+              JOIN documents d ON d.id = s.document_id
+              JOIN collections c ON c.id = s.collection_id
+             WHERE s.status = ?
+             ORDER BY s.score DESC, d.title
+             LIMIT ?
+            """,
+            (str(status), int(limit)),
+        )
+
+    def set_suggestion_status(self, suggestion_ids: Sequence[int], status: str) -> int:
+        wanted = [int(item) for item in suggestion_ids]
+        if not wanted:
+            return 0
+        placeholders = ",".join("?" for _ in wanted)
+        with self._lock:
+            cursor = self._conn.execute(
+                f"UPDATE filing_suggestions SET status = ? WHERE id IN ({placeholders})",
+                (str(status), *wanted),
+            )
+            self._conn.commit()
+        return cursor.rowcount or 0
+
+    def clear_suggestions(self, *, keep_accepted: bool = True) -> int:
+        with self._lock:
+            sql = "DELETE FROM filing_suggestions"
+            if keep_accepted:
+                sql += " WHERE status <> 'accepted'"
+            cursor = self._conn.execute(sql)
+            self._conn.commit()
+        return cursor.rowcount or 0
+
+    # classifier heads ------------------------------------------------------
+
+    def save_head(self, dimension: str, payload: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO classifier_heads(dimension, payload, updated_at) VALUES (?, ?, ?)",
+                (str(dimension), str(payload), utc_now()),
+            )
+            self._conn.commit()
+
+    def load_head(self, dimension: str) -> str | None:
+        rows = self.query("SELECT payload FROM classifier_heads WHERE dimension = ?", (str(dimension),))
+        return str(rows[0]["payload"]) if rows else None
 
     # ----------------------------------------------------------------- stats
 

@@ -14,7 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "knowledge_base"))
 
-from knowledge_base.store import Database
+from knowledge_base.store import SCHEMA_VERSION, Database
 from knowledge_base.sync import sync_source
 
 DOC_A = "# 甲\n\n关于增量同步的内容。\n"
@@ -285,7 +285,7 @@ def test_v1_library_is_migrated_to_source_collections(tmp_path: Path) -> None:
 
     reopened = Database(path)
     try:
-        assert reopened.get_meta("schema_version") == "2"
+        assert reopened.get_meta("schema_version") == str(SCHEMA_VERSION)
 
         rows = reopened.list_collections()
         assert len(rows) == 1
@@ -319,7 +319,7 @@ def test_rerunning_the_migration_never_duplicates_rows(tmp_path: Path) -> None:
     for _ in range(3):
         reopened = Database(path)
         try:
-            assert reopened.get_meta("schema_version") == "2"
+            assert reopened.get_meta("schema_version") == str(SCHEMA_VERSION)
             assert len(reopened.list_collections()) == 1
             assert reopened.query("SELECT COUNT(*) AS n FROM document_collections")[0]["n"] == 1
             # Force the upgrade path again; only the version guard normally stops it.
@@ -329,7 +329,7 @@ def test_rerunning_the_migration_never_duplicates_rows(tmp_path: Path) -> None:
 
     final = Database(path)
     try:
-        assert final.get_meta("schema_version") == "2"
+        assert final.get_meta("schema_version") == str(SCHEMA_VERSION)
         assert len(final.list_collections()) == 1
         assert final.query("SELECT COUNT(*) AS n FROM document_collections")[0]["n"] == 1
         assert final.query("SELECT COUNT(*) AS n FROM collections")[0]["n"] == 1
@@ -341,7 +341,7 @@ def test_rerunning_the_migration_never_duplicates_rows(tmp_path: Path) -> None:
 def test_migration_on_a_fresh_database_creates_nothing(tmp_path: Path) -> None:
     database = Database(tmp_path / "fresh.db")
     try:
-        assert database.get_meta("schema_version") == "2"
+        assert database.get_meta("schema_version") == str(SCHEMA_VERSION)
         assert database.list_collections() == []
         assert database.document_ids_in_collections([]) == []
         assert database.stats()["sources"] == 0

@@ -15,6 +15,7 @@ Contract with the front end
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 import threading
@@ -55,6 +56,8 @@ def debug_log(message: str) -> None:
 HEAVY_OPS = {
     "load_model",
     "import",
+    "analyze",
+    "apply_suggestions",
     "rebuild_fts",
     "purge",
     "vacuum",
@@ -78,6 +81,9 @@ LIGHT_OPS = {
     "document_detail",
     "browse_documents",
     "browse_tags",
+    "list_facets",
+    "list_suggestions",
+    "agent_status",
     "recent_documents",
     "mark_viewed",
     "search",
@@ -300,6 +306,255 @@ class BackendService:
             "encoding": encoding,
             "truncated": truncated,
             "bytes": len(text.encode("utf-8")),
+        }
+
+    # --------------------------------------------------------------- analysis
+
+    def _agent_command(self) -> str:
+        from knowledge_base import agent
+
+        return agent.resolve_command(self.db.get_meta("agent_command"))
+
+    def _op_agent_status(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        from knowledge_base import agent
+
+        info = agent.status(self.db.get_meta("agent_command") or None)
+        info["contract"] = agent.describe_contract()
+        return info
+
+    def _op_set_agent(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        from knowledge_base import agent
+
+        command = str(args.get("command") or "").strip()
+        self.db.set_meta("agent_command", command)
+        if command:
+            os.environ[agent.ENV_COMMAND] = command
+        else:
+            os.environ.pop(agent.ENV_COMMAND, None)
+        return self._op_agent_status({}, progress, cancel)
+
+    def _op_list_facets(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        payload = {
+            "dimensions": [
+                {"dimension": name, "values": values, "documents": docs}
+                for name, values, docs in self.db.facet_dimension_counts()
+            ]
+        }
+        dimension = args.get("dimension")
+        if dimension:
+            payload["values"] = [
+                {"value": value, "documents": docs}
+                for value, docs in self.db.facet_value_counts(str(dimension))
+            ]
+        return payload
+
+    def _op_list_suggestions(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        rows = self.db.list_suggestions(
+            status=str(args.get("status") or "pending"), limit=int(args.get("limit") or 500)
+        )
+        return {
+            "suggestions": [
+                {
+                    "id": row["id"],
+                    "document_id": row["document_id"],
+                    "collection_id": row["collection_id"],
+                    "collection_name": row["collection_name"],
+                    "title": row["title"] or row["rel_path"],
+                    "rel_path": row["rel_path"],
+                    "score": round(float(row["score"]), 4),
+                    "method": row["method"],
+                }
+                for row in rows
+            ]
+        }
+
+    def _op_apply_suggestions(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        """Accept suggestions: assign the documents and mark the rows accepted."""
+        pending = {int(row["id"]): row for row in self.db.list_suggestions(status="pending", limit=10000)}
+        ids = [int(item) for item in (args.get("ids") or pending.keys())]
+        by_collection: dict[int, list[int]] = {}
+        for suggestion_id in ids:
+            row = pending.get(suggestion_id)
+            if row is not None:
+                by_collection.setdefault(int(row["collection_id"]), []).append(int(row["document_id"]))
+        assignments = 0
+        for index, (collection_id, document_ids) in enumerate(by_collection.items(), start=1):
+            if cancel.is_set():
+                break
+            progress(index, max(len(by_collection), 1), f"归类 {index}/{len(by_collection)}")
+            assignments += self.db.assign_documents(collection_id, document_ids)
+        return {"assignments": assignments, "accepted": self.db.set_suggestion_status(ids, "accepted")}
+
+    def _op_analyze(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        """Extract facets from new/changed chunks, then suggest where documents belong.
+
+        Incremental by construction: chunks that already carry facets are skipped, so running this
+        after every import only touches what changed. Extraction is rule-based (exact and free);
+        when an agent command is configured the documents are also sent there for
+        summary/tags/entities and the results are merged.
+        """
+        from knowledge_base import agent, analyze
+
+        started = time.monotonic()
+        documents = self.db.all_documents()
+        scope = args.get("collection_id")
+        if scope not in (None, 0, "", "0"):
+            allowed = set(self.db.document_ids_in_collections(self.db.collection_subtree_ids(int(scope))))
+            documents = [document for document in documents if document.id in allowed]
+
+        already = self.db.analyzed_chunk_ids()
+        limit = int(args.get("limit") or 0)
+        chunks_done = skipped = facet_rows = keywords = 0
+        touched_documents = 0
+
+        for index, document in enumerate(documents, start=1):
+            if cancel.is_set():
+                break
+            progress(index, len(documents), f"梳理 {Path(document.rel_path).name}")
+            touched = False
+            for chunk in self.db.chunks_for_document(document.id):
+                if cancel.is_set():
+                    break
+                if chunk.id in already:
+                    skipped += 1
+                    continue
+                body = chunk.body or ""
+                rows = [facet.as_row() for facet in analyze.extract_facets(body)]
+                phrases = analyze.keyphrases(body, limit=8)
+                rows.extend(("keyword", phrase, 1.0, "rule", -1, -1) for phrase in phrases)
+                self.db.replace_facets(chunk.id, document.id, rows)
+                facet_rows += len(rows)
+                keywords += len(phrases)
+                chunks_done += 1
+                touched = True
+            touched_documents += 1 if touched else 0
+            if limit and chunks_done >= limit:
+                break
+
+        agent_note = ""
+        command = self._agent_command()
+        if command and args.get("use_agent", True) and not cancel.is_set():
+            try:
+                agent_note = f"智能体补充 {self._agent_enrich(documents, command, progress, cancel)} 篇"
+            except Exception as exc:  # noqa: BLE001 - local facets stand on their own
+                agent_note = f"智能体不可用：{exc}"
+                debug_log(f"analyze: agent -> {exc}")
+
+        filing = self._suggest_filings(documents, progress, cancel)
+        return {
+            "cancelled": cancel.is_set(),
+            "scanned_documents": len(documents),
+            "documents": touched_documents,
+            "chunks": chunks_done,
+            "skipped_chunks": skipped,
+            "facets": facet_rows,
+            "keywords": keywords,
+            "suggestions": filing["count"],
+            "method": filing["method"],
+            "seeded_collections": filing["seeded"],
+            "agent": agent_note,
+            "seconds": round(time.monotonic() - started, 2),
+        }
+
+    def _agent_enrich(self, documents, command: str, progress: Progress, cancel: threading.Event) -> int:
+        from knowledge_base import agent
+
+        labels = [row.name for row in self.db.list_collections()]
+        written = 0
+        batch: list[dict] = []
+
+        def flush() -> None:
+            nonlocal batch, written
+            if not batch:
+                return
+            result = agent.run(command, batch, labels=labels)
+            if not result.ok:
+                raise RuntimeError(result.reason)
+            for entry in batch:
+                payload = result.documents.get(int(entry["id"]))
+                chunks = self.db.chunks_for_document(int(entry["id"]))
+                if not payload or not chunks:
+                    continue
+                target = chunks[0].id
+                existing = [tuple(row) for row in self.db.facets_for_chunk(target)]
+                known = {item[:2] for item in existing}
+                fresh = [row for row in agent.normalize(payload, labels)["facets"] if row[:2] not in known]
+                if fresh:
+                    self.db.replace_facets(target, int(entry["id"]), [*existing, *fresh])
+                    written += 1
+            batch = []
+
+        for document in documents:
+            if cancel.is_set():
+                break
+            try:
+                text = Path(document.abs_path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            batch.append({"id": document.id, "text": text})
+            if len(batch) >= agent.DEFAULT_BATCH:
+                progress(0, 1, f"智能体分析中（已完成 {written} 篇）")
+                flush()
+        flush()
+        return written
+
+    def _suggest_filings(self, documents, progress: Progress, cancel: threading.Event) -> dict:
+        """Score documents against collections that have seeds (nearest prototype + head)."""
+        from knowledge_base import analyze
+
+        seeds = self.db.all_seeds()
+        if not seeds:
+            return {"count": 0, "method": "no-seeds", "seeded": 0}
+        if not (self.embedder.loaded or self.embedder.is_cached()):
+            return {"count": 0, "method": "no-model", "seeded": len(seeds)}
+        with self._embed_lock:
+            if not self.embedder.ensure_model():
+                return {"count": 0, "method": "no-model", "seeded": len(seeds)}
+
+        names = {row.id: row.name for row in self.db.list_collections()}
+        by_name = {name: identity for identity, name in names.items()}
+        collection_vectors: dict[str, list[list[float]]] = {}
+        for collection_id, texts in seeds.items():
+            name = names.get(int(collection_id))
+            if not name:
+                continue
+            with self._embed_lock:
+                collection_vectors[name] = [
+                    list(map(float, vector)) for vector in self.embedder.embed_documents(texts)
+                ]
+        if len(collection_vectors) < 2:
+            return {"count": 0, "method": "needs-2-collections", "seeded": len(collection_vectors)}
+
+        head = analyze.SoftmaxHead.from_json(self.db.load_head("filing") or "")
+        rows: list[tuple[int, int, float]] = []
+        for index, document in enumerate(documents, start=1):
+            if cancel.is_set():
+                break
+            progress(index, len(documents), f"归档评估 {Path(document.rel_path).name}")
+            chunks = self.db.chunks_for_document(document.id)
+            if not chunks:
+                continue
+            with self._embed_lock:
+                vectors = [
+                    list(map(float, vector))
+                    for vector in self.embedder.embed_documents([chunk.body or "" for chunk in chunks[:12]])
+                ]
+            vector = analyze.document_vector(vectors)
+            if not vector:
+                continue
+            prototype = analyze.classify_by_prototype(vector, collection_vectors, top=3)
+            fused = analyze.fuse_scores(prototype, head.predict(vector) if head.weights else [])
+            for label, score in fused:
+                identity = by_name.get(label)
+                if identity is not None and score > 0:
+                    rows.append((document.id, identity, score))
+
+        self.db.clear_suggestions()
+        method = "prototype+head" if head.weights else "prototype"
+        return {
+            "count": self.db.record_suggestions(rows, method=method),
+            "method": method,
+            "seeded": len(collection_vectors),
         }
 
     # --------------------------------------------------------------- browsing
