@@ -82,6 +82,8 @@ LIGHT_OPS = {
     "browse_documents",
     "browse_tags",
     "list_facets",
+    "document_facets",
+    "add_seed",
     "list_suggestions",
     "agent_status",
     "agent_queue",
@@ -351,6 +353,25 @@ class BackendService:
                 for value, docs in self.db.facet_value_counts(str(dimension))
             ]
         return payload
+
+    def _op_add_seed(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        """Register one seed snippet for a collection (the few-shot examples of the A layer)."""
+        self.db.add_seed(int(args["collection_id"]), str(args.get("text") or ""))
+        return {"seeds": self.db.seed_counts()}
+
+    def _op_document_facets(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        rows = self.db.facets_for_document(int(args["document_id"]))
+        return {
+            "facets": [
+                {
+                    "dimension": row["dimension"],
+                    "value": row["value"],
+                    "score": float(row["score"]),
+                    "chunk_id": row["chunk_id"],
+                }
+                for row in rows
+            ]
+        }
 
     def _op_list_suggestions(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
         rows = self.db.list_suggestions(

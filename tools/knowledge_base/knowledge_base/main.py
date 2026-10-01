@@ -235,6 +235,43 @@ class SettingsDialog(QDialog):
         backend_form.addRow("", restart)
         layout.addWidget(backend_box)
 
+        # ---- agent bridge ----------------------------------------------
+        agent_box = QFrame()
+        agent_box.setObjectName("panel")
+        agent_form = QFormLayout(agent_box)
+        agent_form.setContentsMargins(16, 14, 16, 14)
+        self.agent_command = QLineEdit()
+        self.agent_command.setPlaceholderText("留空＝只用本地规则；例如 opencode -p {prompt} -f json -q")
+        save_agent = QPushButton("保存命令")
+        save_agent.clicked.connect(
+            lambda: self.window.run_light("set_agent", command=self.agent_command.text().strip())
+        )
+        command_row = QWidget()
+        command_row.setLayout(QHBoxLayout())
+        command_row.layout().setContentsMargins(0, 0, 0, 0)
+        command_row.layout().addWidget(self.agent_command, 1)
+        command_row.layout().addWidget(save_agent)
+
+        self.queue_value = QLabel("-")
+        self.queue_value.setWordWrap(True)
+        export_button = QPushButton("导出任务包")
+        export_button.clicked.connect(
+            lambda: self.window.run_heavy("export_agent_tasks", collection_id=self.window._scope_id)
+        )
+        collect_button = QPushButton("吸收智能体结果")
+        collect_button.clicked.connect(lambda: self.window.run_heavy("collect_agent_results"))
+        queue_row = QWidget()
+        queue_row.setLayout(QHBoxLayout())
+        queue_row.layout().setContentsMargins(0, 0, 0, 0)
+        queue_row.layout().addWidget(export_button)
+        queue_row.layout().addWidget(collect_button)
+        queue_row.layout().addStretch()
+
+        agent_form.addRow("智能体命令", command_row)
+        agent_form.addRow("任务队列", self.queue_value)
+        agent_form.addRow("", queue_row)
+        layout.addWidget(agent_box)
+
         # ---- maintenance ------------------------------------------------
         maintenance = QFrame()
         maintenance.setObjectName("panel")
@@ -356,6 +393,9 @@ class KnowledgeBaseWindow(QMainWindow):
         self._active_index = 0
         self._active_source = "browse"
         self._tree_dirty = False
+        self.suggestion_dialog = None
+        self.suggestion_list = None
+        self.facets_ready = False
         self._current_document: dict | None = None
         self._model_status: dict = {}
         self.settings_dialog: SettingsDialog | None = None
@@ -468,6 +508,11 @@ class KnowledgeBaseWindow(QMainWindow):
         add("添加文件夹", self._add_folder, primary=True)
         add("添加文件", self._add_files)
         add("增量同步", lambda: self._start_import(self._selected_source_paths()))
+        add("智能梳理", self.run_analyze)
+        self.suggestion_button = QPushButton("归档建议")
+        self.suggestion_button.clicked.connect(self.open_suggestions)
+        row.addWidget(self.suggestion_button)
+        self.buttons.append(self.suggestion_button)
         add("刷新", self.refresh_all)
         row.addStretch()
         self.scope_label = QLabel("检索范围：全部文档")
@@ -627,6 +672,9 @@ class KnowledgeBaseWindow(QMainWindow):
         self.doc_title.setObjectName("title")
         self.preview_info = QLabel("-")
         self.preview_info.setObjectName("subtitle")
+        self.facets_label = QLabel("")
+        self.facets_label.setObjectName("subtitleSmall")
+        self.facets_label.setWordWrap(True)
 
         previous = QPushButton("上一篇")
         previous.clicked.connect(lambda: self._step_document(-1))
@@ -653,6 +701,7 @@ class KnowledgeBaseWindow(QMainWindow):
         layout.addLayout(header)
         layout.addWidget(self.preview, 1)
         layout.addWidget(self.preview_info)
+        layout.addWidget(self.facets_label)
         layout.addLayout(buttons)
         return panel
 
@@ -909,6 +958,55 @@ class KnowledgeBaseWindow(QMainWindow):
             self._render_model()
         elif purpose == "read_file":
             self._render_preview(data if isinstance(data, dict) else {})
+        elif purpose == "analyze":
+            self._show_task_report(
+                "智能梳理完成",
+                f"扫描 {data.get('scanned_documents')} 篇 · 处理 {data.get('chunks')} 个文本块"
+                f"（跳过 {data.get('skipped_chunks')} 个未变化）\n"
+                f"抽取 {data.get('facets')} 条（关键词 {data.get('keywords')}）\n"
+                f"归档建议 {data.get('suggestions')} 条（方法 {data.get('method')}）\n"
+                + (f"{data.get('agent')}\n" if data.get("agent") else "")
+                + f"耗时 {data.get('seconds')}s",
+            )
+            self._submit("suggestions", "list_suggestions", status="pending")
+        elif purpose == "suggestions":
+            self._render_suggestions(data if isinstance(data, dict) else {})
+        elif purpose == "list_suggestions":
+            self._render_suggestions(data if isinstance(data, dict) else {})
+        elif purpose == "apply_suggestions":
+            self._show_task_report(
+                "归档完成",
+                f"接受 {data.get('accepted')} 条建议，新增 {data.get('assignments')} 次归类。",
+            )
+            self.refresh_all()
+        elif purpose in ("export_agent_tasks",):
+            self._show_task_report(
+                "任务包已导出",
+                f"共 {len(data.get('tasks') or [])} 个任务、{data.get('documents')} 篇文档\n"
+                f"目录：{data.get('queue')}\n"
+                "用 OpenCode（或任何工具）打开任务目录，按里面的 README 把结果写到 out/result.json，"
+                "再点「吸收智能体结果」。",
+            )
+            self.run_light("agent_queue")
+        elif purpose == "collect_agent_results":
+            self._show_task_report(
+                "已吸收智能体结果",
+                f"合并 {data.get('documents')} 篇 / {data.get('facets')} 条抽取，归档 {data.get('tasks')} 个任务。\n"
+                + (f"跳过：{'；'.join(data.get('skipped') or [])}" if data.get("skipped") else ""),
+            )
+            self.run_light("agent_queue")
+            self._submit("list_facets", "list_facets")
+        elif purpose in ("agent_queue", "set_agent_queue", "set_agent"):
+            if data.get("pending_count") is not None:
+                self._render_queue(data)
+            elif self.settings_dialog is not None:
+                self.settings_dialog.refresh(data, {}, self.client.is_alive(), self.client.pid)
+            if getattr(self, "agent_command", None) is not None and data.get("command") is not None:
+                self.agent_command.setText(str(data.get("command") or ""))
+        elif purpose == "list_facets":
+            self.facets_ready = True
+        elif purpose == "document_facets":
+            self._render_facets(data if isinstance(data, dict) else {})
         elif purpose == "collection_write":
             self.refresh_all()
         elif purpose in HEAVY_OPS:
@@ -998,6 +1096,8 @@ class KnowledgeBaseWindow(QMainWindow):
         self._submit("sources", "list_sources")
         self._submit("tags", "browse_tags")
         self._submit("recent", "recent_documents", limit=100)
+        self._submit("suggestions", "list_suggestions", status="pending")
+        self.run_light("agent_queue")
 
     def _render_stats(self) -> None:
         stats = self._stats
@@ -1173,6 +1273,101 @@ class KnowledgeBaseWindow(QMainWindow):
         self._select_scope(None, "all")
         self.browse()
 
+    # ------------------------------------------------------------- analysis
+
+    def run_analyze(self) -> None:
+        """Extract facets for new/changed chunks and refresh the filing suggestions."""
+        self.run_heavy("analyze", collection_id=self._scope_id, use_agent=True)
+
+    def run_light(self, op: str, **args) -> None:
+        """A quick operation that does not need the busy state."""
+        self._submit(op, op, **args)
+
+    def open_suggestions(self) -> None:
+        self._submit("suggestions", "list_suggestions", status="pending")
+        if self.suggestion_dialog is not None and self.suggestion_dialog.isVisible():
+            self.suggestion_dialog.raise_()
+            return
+        self.suggestion_dialog = QDialog(self)
+        self.suggestion_dialog.setWindowTitle("归档建议")
+        self.suggestion_dialog.resize(760, 520)
+        self.suggestion_list = QTreeWidget()
+        self.suggestion_list.setHeaderLabels(["接受", "文档", "建议分类", "分数", "依据"])
+        self.suggestion_list.setRootIsDecorated(False)
+        self.suggestion_list.setColumnWidth(0, 52)
+        self.suggestion_list.setColumnWidth(1, 260)
+        accept_all = QPushButton("全部接受")
+        accept_all.setObjectName("primaryButton")
+        accept_all.clicked.connect(lambda: self._apply_suggestions(all_of=True))
+        accept_checked = QPushButton("接受所选")
+        accept_checked.clicked.connect(lambda: self._apply_suggestions(all_of=False))
+        close = QPushButton("关闭")
+        close.clicked.connect(self.suggestion_dialog.close)
+        hint = QLabel("建议来自种子示例与你的确认记录；接受后文档会被归入对应分类。")
+        hint.setObjectName("subtitle")
+        hint.setWordWrap(True)
+        buttons = QHBoxLayout()
+        buttons.addWidget(accept_all)
+        buttons.addWidget(accept_checked)
+        buttons.addStretch()
+        buttons.addWidget(close)
+        layout = QVBoxLayout(self.suggestion_dialog)
+        layout.addWidget(hint)
+        layout.addWidget(self.suggestion_list, 1)
+        layout.addLayout(buttons)
+        self.suggestion_dialog.show()
+
+    def _apply_suggestions(self, *, all_of: bool) -> None:
+        ids = []
+        if not all_of:
+            for index in range(self.suggestion_list.topLevelItemCount()):
+                item = self.suggestion_list.topLevelItem(index)
+                if item.checkState(0) == Qt.CheckState.Checked:
+                    ids.append(item.data(0, ROLE_ID))
+        if not all_of and not ids:
+            self.statusBar().showMessage("没有勾选任何建议。", 5000)
+            return
+        self.run_heavy("apply_suggestions", ids=ids)
+
+    def _render_suggestions(self, payload: dict) -> None:
+        suggestions = (payload or {}).get("suggestions") or []
+        self.suggestion_button.setText(f"归档建议 ({len(suggestions)})" if suggestions else "归档建议")
+        if getattr(self, "suggestion_list", None) is None:
+            return
+        self.suggestion_list.clear()
+        for entry in suggestions:
+            item = QTreeWidgetItem(["", entry["title"], entry["collection_name"], f"{entry['score']:.3f}", entry["method"]])
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(0, Qt.CheckState.Checked)
+            item.setData(0, ROLE_ID, entry["id"])
+            item.setToolTip(1, entry["rel_path"])
+            self.suggestion_list.addTopLevelItem(item)
+
+    def _render_queue(self, payload: dict) -> None:
+        """Show the agent task queue in the settings dialog."""
+        if getattr(self, "queue_value", None) is None:
+            return
+        pending = int(payload.get("pending_count") or 0)
+        ready = int(payload.get("ready_count") or 0)
+        self.queue_value.setText(
+            f"{payload.get('root')}\n待处理 {pending} 个任务，其中 {ready} 个已写好结果"
+            + ("" if ready else "（把结果写到任务的 out/result.json 后点「吸收智能体结果」）")
+        )
+
+    def _render_facets(self, payload: dict) -> None:
+        """Show the selected document's extracted facets under the preview."""
+        grouped: dict[str, list[str]] = {}
+        for facet in (payload or {}).get("facets") or []:
+            grouped.setdefault(facet["dimension"], []).append(facet["value"])
+        if not grouped:
+            self.facets_label.setText("")
+            return
+        parts = []
+        for dimension in sorted(grouped, key=lambda name: (-len(grouped[name]), name))[:6]:
+            values = "、".join(grouped[dimension][:4])
+            parts.append(f"{dimension}: {values}")
+        self.facets_label.setText("抽取维度 · " + "   |   ".join(parts))
+
     # -------------------------------------------------------------- browsing
 
     def browse(self) -> None:
@@ -1231,6 +1426,7 @@ class KnowledgeBaseWindow(QMainWindow):
         self._active_source = "browse"
         self._submit("view", "mark_viewed", document_id=self._current_document["id"])
         self._submit("read_file", "read_file", path=self._current_document["abs_path"])
+        self._submit("document_facets", "document_facets", document_id=self._current_document["id"])
 
     def _step_document(self, delta: int) -> None:
         """Move to the previous/next document in whichever list is in front."""
