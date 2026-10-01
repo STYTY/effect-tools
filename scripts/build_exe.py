@@ -10,7 +10,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 ENTRYPOINT = ROOT / "src" / "effect_tools" / "__main__.py"
 EROFS_TOOL = ROOT / "tools" / "erofs_parser"
 REMINDER_TOOL = ROOT / "tools" / "reminder"
+KNOWLEDGE_TOOL = ROOT / "tools" / "knowledge_base"
 RELEASE_DIR = ROOT / "release" / "effect-tools"
+ICON = ROOT / "assets" / "icons" / "effect-tools.ico"
 
 
 def run(command: list[str]) -> None:
@@ -22,6 +24,7 @@ def main() -> int:
     run([sys.executable, "scripts/validate.py"])
     run([sys.executable, "tools/erofs_parser/build_exe.py"])
     run([sys.executable, "tools/reminder/build_exe.py"])
+    run([sys.executable, "tools/knowledge_base/build_exe.py"])
     run(
         [
             sys.executable,
@@ -35,12 +38,15 @@ def main() -> int:
             "effect-tools",
             "--paths",
             str(ROOT / "src"),
+            "--icon",
+            str(ICON),
             str(ENTRYPOINT),
         ]
     )
     print(f"Built {ROOT / 'dist' / 'effect-tools.exe'}")
     print(f"Built {EROFS_TOOL / 'dist' / 'erofs-parser.exe'}")
     print(f"Built {REMINDER_TOOL / 'dist' / 'reminder-tool.exe'}")
+    print(f"Built {KNOWLEDGE_TOOL / 'dist' / 'knowledge-base.exe'}")
     assemble_release()
     return 0
 
@@ -50,6 +56,7 @@ def assemble_release() -> None:
         shutil.rmtree(RELEASE_DIR)
     (RELEASE_DIR / "tools" / "erofs_parser").mkdir(parents=True)
     (RELEASE_DIR / "tools" / "reminder").mkdir(parents=True)
+    (RELEASE_DIR / "tools" / "knowledge_base").mkdir(parents=True)
 
     shutil.copy2(ROOT / "dist" / "effect-tools.exe", RELEASE_DIR / "effect-tools.exe")
     shutil.copy2(
@@ -59,6 +66,10 @@ def assemble_release() -> None:
     shutil.copy2(
         REMINDER_TOOL / "dist" / "reminder-tool.exe",
         RELEASE_DIR / "tools" / "reminder" / "reminder-tool.exe",
+    )
+    shutil.copy2(
+        KNOWLEDGE_TOOL / "dist" / "knowledge-base.exe",
+        RELEASE_DIR / "tools" / "knowledge_base" / "knowledge-base.exe",
     )
 
     source_bin = EROFS_TOOL / "dist" / "bin"

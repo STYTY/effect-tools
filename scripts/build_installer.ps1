@@ -1,5 +1,8 @@
 param(
-    [string]$MakeNsisPath = ""
+    [string]$MakeNsisPath = "",
+    [switch]$BundleModel,
+    [string]$ModelCache = "$env:LOCALAPPDATA\effect-tools\models",
+    [string]$ModelRepo = "models--Qdrant--bge-small-zh-v1.5"
 )
 
 $ErrorActionPreference = "Stop"
@@ -7,12 +10,44 @@ $root = Split-Path -Parent $PSScriptRoot
 $releaseDirectory = Join-Path $root "release\effect-tools"
 $installerDirectory = Join-Path $root "installer"
 $definition = Join-Path $installerDirectory "effect-tools.nsi"
-$output = Join-Path $root "installer\output\effect-tools-setup.exe"
+# Two artefacts: the slim installer downloads the model on first use, the bundled one carries it.
+$bundleDirectory = Join-Path $releaseDirectory "tools\knowledge_base\models"
+if ($BundleModel) {
+    $output = Join-Path $root "installer\output\effect-tools-setup-with-model.exe"
+} else {
+    $output = Join-Path $root "installer\output\effect-tools-setup.exe"
+}
 
 if (-not (Test-Path (Join-Path $releaseDirectory "effect-tools.exe"))) {
     throw "Build release/effect-tools before creating the installer."
 }
 
+# ------------------------------------------------------------------ preset model
+# The ONNX weights are staged inside the tool's folder so the packaged application finds them
+# without any network access; model_store looks there first and copies them into the user cache.
+if ($BundleModel) {
+    $source = Join-Path $ModelCache $ModelRepo
+    if (-not (Test-Path $source)) {
+        throw "Preset model not found at $source. Run the knowledge base once to download it, or pass -ModelCache."
+    }
+    $onnx = Get-ChildItem $source -Recurse -Filter *.onnx -ErrorAction SilentlyContinue
+    if (-not $onnx) { throw "No .onnx file inside $source - refusing to build a broken preset." }
+
+    Write-Host "Staging preset model from $source"
+    if (Test-Path $bundleDirectory) { Remove-Item $bundleDirectory -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path (Split-Path $bundleDirectory) | Out-Null
+    Copy-Item $source $bundleDirectory -Recurse -Force
+
+    # Keep the licence text with the weights: MIT for the model, and the repack notice.
+    Copy-Item (Join-Path $root "licenses\bge-small-zh-v1.5-MODEL-CARD.md") $bundleDirectory -Force -ErrorAction SilentlyContinue
+    Copy-Item (Join-Path $root "THIRD_PARTY_NOTICES.md") $bundleDirectory -Force -ErrorAction SilentlyContinue
+    Write-Host ("Preset size: {0:N1} MB" -f ((Get-ChildItem $bundleDirectory -Recurse -File | Measure-Object Length -Sum).Sum / 1MB))
+} elseif (Test-Path $bundleDirectory) {
+    # Never leak a preset into the slim build.
+    Remove-Item $bundleDirectory -Recurse -Force
+}
+
+# ------------------------------------------------------------------------ makensis
 if (-not $MakeNsisPath) {
     $command = Get-Command "makensis.exe" -ErrorAction SilentlyContinue
     if ($command) {
@@ -41,7 +76,10 @@ if (-not $versionMatch.Success) {
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $output) | Out-Null
 Push-Location $installerDirectory
 try {
-    & $MakeNsisPath "/DAPPVERSION=$($versionMatch.Groups[1].Value)" $definition
+    $arguments = @("/DAPPVERSION=$($versionMatch.Groups[1].Value)")
+    if ($BundleModel) { $arguments += "/DBUNDLEMODEL" }
+    $arguments += $definition
+    & $MakeNsisPath @arguments
     if ($LASTEXITCODE -ne 0) {
         throw "NSIS failed with exit code $LASTEXITCODE."
     }
@@ -53,4 +91,4 @@ if (-not (Test-Path $output)) {
     throw "Installer was not created at $output."
 }
 
-Write-Host "Built $output"
+Write-Host ("Built {0} ({1:N2} MB)" -f $output, ((Get-Item $output).Length / 1MB))

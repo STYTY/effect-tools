@@ -46,3 +46,8 @@ Thumbs.db
 /tools/erofs_parser/bin/
 /release/
 /installer/output/
+
+# Test scratch directories created inside the checkout
+pytest-of-*/
+.e2e/
+

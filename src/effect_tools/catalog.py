@@ -12,7 +12,7 @@ class ToolItem:
     status: str = "Ready"
 
 
-CATEGORIES = ("All", "File Parsing", "Reminders")
+CATEGORIES = ("All", "File Parsing", "Reminders", "Knowledge")
 
 TOOLS: tuple[ToolItem, ...] = (
     ToolItem(
@@ -26,6 +26,12 @@ TOOLS: tuple[ToolItem, ...] = (
         "Schedule quiet tray reminders with flashing icon alerts and double-Ctrl wake.",
         "Reminders",
         "tools/reminder/reminder-tool.exe",
+    ),
+    ToolItem(
+        "Knowledge Base",
+        "Index Markdown into a local database and search it by keyword or meaning.",
+        "Knowledge",
+        "tools/knowledge_base/knowledge-base.exe",
     ),
 )
 
