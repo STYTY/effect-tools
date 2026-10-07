@@ -403,11 +403,11 @@ function Test-WmiLaunch {
     # success while the window it launched was still alive.
     $killCode = $LASTEXITCODE
     $gone = $false
- ($k = 0; $k -lt 20; $k++) {
+for ($k = 0; $k -lt 20; $k++) {
         Start-Sleep -Milliseconds 250
         if (-not (Get-Process -Name $ProcName -ErrorAction SilentlyContinue)) { $gone = $true; break }
     }
- (-not $gone) {
+if (-not $gone) {
         Write-Output ("{0,-16} LEFT RUNNING after taskkill (exit {1}) - this window was not cleaned up" -f $Label, $killCode)
         $script:LeftRunning = [int]$script:LeftRunning + 1
     }
