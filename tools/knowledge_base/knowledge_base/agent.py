@@ -102,6 +102,21 @@ class AgentResult:
     command: str = ""
 
 
+def child_environment() -> dict:
+    """Environment for the agent subprocess.
+
+    A prompt full of Chinese is passed on the command line, and the agent writes Chinese back.
+    On Windows the child's standard streams default to the console code page, so a Python-based
+    bridge dies with ``UnicodeEncodeError: 'charmap' codec can't encode ...`` before it can
+    answer - which is exactly how the CI pipeline went red. Asking children to speak UTF-8 is
+    harmless for CLIs that are not Python, and the parent decodes as UTF-8.
+    """
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env.setdefault("PYTHONUTF8", "1")
+    return env
+
+
 def resolve_command(explicit: str | None = None) -> str:
     return (explicit or os.environ.get(ENV_COMMAND) or "").strip()
 
@@ -184,6 +199,7 @@ def run(
         stdin_payload = json.dumps(build_request(documents, labels=labels), ensure_ascii=False)
 
     started = time.monotonic()
+    child_env = child_environment()
     try:
         if mode == "stdin":
             completed = subprocess.run(
@@ -196,6 +212,7 @@ def run(
                 cwd=str(cwd) if cwd else None,
                 encoding="utf-8",
                 errors="replace",
+                env=child_env,
             )
         else:
             # The prompt is already in the command line; give the child a closed stdin so a CLI
@@ -210,6 +227,7 @@ def run(
                 cwd=str(cwd) if cwd else None,
                 encoding="utf-8",
                 errors="replace",
+                env=child_env,
             )
     except subprocess.TimeoutExpired:
         return AgentResult(ok=False, reason=f"智能体超时（{limit}s）", seconds=time.monotonic() - started, command=argv_line)
@@ -338,6 +356,10 @@ def normalize(entry: dict, labels: list[str]) -> dict:
         except (TypeError, ValueError):
             score = 1.0
         label_scores.append((label, max(0.0, min(score, 1.0))))
+    # The agent's own classification is kept as a facet so the filing stage can use it: it is a
+    # real judgement about the document, not just another tag.
+    for label, score in label_scores:
+        facets.append((f"label:{label}"[:60], f"{score:.4f}", score, "agent", -1, -1))
     return {"facets": facets, "labels": label_scores}
 
 
