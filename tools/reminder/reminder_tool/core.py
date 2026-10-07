@@ -15,7 +15,7 @@ class Reminder:
 
 def reminder_preview(reminder: Reminder | None) -> str:
     if reminder is None:
-        return "No active reminder"
+        return "暂无提醒"
     due = reminder.due_at.strftime("%Y-%m-%d %H:%M")
     return f"{due} - {reminder.content}"
 

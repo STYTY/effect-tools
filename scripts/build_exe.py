@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import pathlib
 import shutil
 import subprocess
@@ -13,6 +14,7 @@ REMINDER_TOOL = ROOT / "tools" / "reminder"
 KNOWLEDGE_TOOL = ROOT / "tools" / "knowledge_base"
 RELEASE_DIR = ROOT / "release" / "effect-tools"
 ICON = ROOT / "assets" / "icons" / "effect-tools.ico"
+PYPROJECT = ROOT / "pyproject.toml"
 
 
 def run(command: list[str]) -> None:
@@ -40,6 +42,12 @@ def main() -> int:
             str(ROOT / "src"),
             "--icon",
             str(ICON),
+            # 窗口图标和「关于」对话框都在运行时读取这些文件，因此除嵌入可执行文件外
+            # 还要把它们装进包里：assets/icons 提供图标，pyproject.toml 提供版本号。
+            "--add-data",
+            f"{ICON.parent}{os.pathsep}assets/icons",
+            "--add-data",
+            f"{PYPROJECT}{os.pathsep}.",
             str(ENTRYPOINT),
         ]
     )

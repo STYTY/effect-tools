@@ -39,7 +39,7 @@ def test_reminder_preview_formats_content() -> None:
     reminder = Reminder(datetime(2026, 1, 1, 12, 30), "meeting")
 
     assert reminder_preview(reminder) == "2026-01-01 12:30 - meeting"
-    assert reminder_preview(None) == "No active reminder"
+    assert reminder_preview(None) == "暂无提醒"
 
 
 def test_reminders_can_be_managed_individually() -> None:

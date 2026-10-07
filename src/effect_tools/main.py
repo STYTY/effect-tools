@@ -4,7 +4,7 @@ import sys
 import subprocess
 from pathlib import Path
 
-from PySide6.QtGui import QColor, QFont, QIcon, QPalette
+from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -19,11 +19,17 @@ from PySide6.QtWidgets import (
     QStatusBar,
     QVBoxLayout,
     QWidget,
-    QMessageBox,
 )
 
-from effect_tools.catalog import CATEGORIES, TOOLS, ToolItem
-from effect_tools.notices import OPEN_SOURCE_NOTICE
+from effect_tools import __version__ as APP_VERSION
+from effect_tools.catalog import ALL_CATEGORY, CATEGORIES, TOOLS, ToolItem
+from effect_tools.icons import asset_icon
+from effect_tools.notices import show_about
+
+#: 窗口标题与「关于」对话框里显示的程序名。
+APP_NAME = "effect-tools 工具箱"
+#: assets/icons 里对应的图标文件名（不含扩展名）。
+APP_ICON = "effect-tools"
 
 
 class ToolCard(QFrame):
@@ -46,7 +52,7 @@ class ToolCard(QFrame):
         status = QLabel(item.status)
         status.setObjectName("cardStatus")
 
-        launch = QPushButton("Launch")
+        launch = QPushButton("启动")
         launch.setObjectName("launchButton")
         launch.clicked.connect(self._launch_tool)
 
@@ -77,13 +83,14 @@ class ToolCard(QFrame):
 class ToolboxWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("effect-tools")
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(asset_icon(APP_ICON))
         self.setMinimumSize(980, 640)
         self.cards: list[ToolCard] = []
 
         self._build_ui()
         self._apply_theme()
-        self._filter_tools("All")
+        self._filter_tools(ALL_CATEGORY)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -99,7 +106,7 @@ class ToolboxWindow(QMainWindow):
         self.setCentralWidget(root)
 
         status_bar = QStatusBar()
-        status_bar.showMessage("Ready")
+        status_bar.showMessage("就绪")
         self.setStatusBar(status_bar)
 
     def _build_sidebar(self) -> QWidget:
@@ -107,7 +114,7 @@ class ToolboxWindow(QMainWindow):
         sidebar.setObjectName("sidebar")
         sidebar.setFixedWidth(210)
 
-        app_name = QLabel("Menu")
+        app_name = QLabel("菜单")
         app_name.setObjectName("appName")
 
         subtitle = QLabel("effect-tools")
@@ -121,7 +128,7 @@ class ToolboxWindow(QMainWindow):
         self.category_list.setCurrentRow(0)
         self.category_list.currentTextChanged.connect(self._filter_tools)
 
-        footer = QLabel("Local executable tools")
+        footer = QLabel("本地可执行工具")
         footer.setObjectName("sidebarFooter")
 
         layout = QVBoxLayout(sidebar)
@@ -160,30 +167,30 @@ class ToolboxWindow(QMainWindow):
         header = QFrame()
         header.setObjectName("header")
 
-        title = QLabel("File Parsing")
-        title.setObjectName("pageTitle")
+        self.page_title = QLabel(ALL_CATEGORY)
+        self.page_title.setObjectName("pageTitle")
 
-        summary = QLabel("Dedicated parsers and extractors are launched as standalone tools.")
+        summary = QLabel("各工具以独立程序方式启动，可从左侧切换分类。")
         summary.setObjectName("pageSummary")
         summary.setWordWrap(True)
 
-        refresh = QPushButton("Refresh")
+        refresh = QPushButton("刷新")
         refresh.setObjectName("secondaryButton")
-        refresh.clicked.connect(lambda: self.statusBar().showMessage("Tool list refreshed.", 3000))
+        refresh.clicked.connect(lambda: self.statusBar().showMessage("工具列表已刷新。", 3000))
 
-        notices = QPushButton("Open Source Notices")
-        notices.setObjectName("secondaryButton")
-        notices.clicked.connect(self._show_open_source_notices)
+        about = QPushButton("关于")
+        about.setObjectName("secondaryButton")
+        about.clicked.connect(self._show_about)
 
         title_group = QVBoxLayout()
         title_group.setSpacing(4)
-        title_group.addWidget(title)
+        title_group.addWidget(self.page_title)
         title_group.addWidget(summary)
 
         layout = QHBoxLayout(header)
         layout.setContentsMargins(18, 16, 18, 16)
         layout.addLayout(title_group, 1)
-        layout.addWidget(notices)
+        layout.addWidget(about)
         layout.addWidget(refresh)
         return header
 
@@ -195,24 +202,29 @@ class ToolboxWindow(QMainWindow):
                 widget.setParent(None)
 
         visible_cards = [
-            card for card in self.cards if category == "All" or card.item.category == category
+            card
+            for card in self.cards
+            if category == ALL_CATEGORY or card.item.category == category
         ]
         for index, card in enumerate(visible_cards):
             self.grid.addWidget(card, index // 2, index % 2)
 
-        self.statusBar().showMessage(f"Showing {len(visible_cards)} tools in {category}.", 2500)
+        self.page_title.setText("全部工具" if category == ALL_CATEGORY else category)
+        self.statusBar().showMessage(
+            f"当前显示「{category}」下的 {len(visible_cards)} 个工具。", 2500
+        )
 
     def launch_tool(self, item: ToolItem) -> None:
         exe_path = self._tool_executable_path(item)
         if not exe_path.exists():
-            self.statusBar().showMessage(f"Missing executable: {exe_path}", 8000)
+            self.statusBar().showMessage(f"缺少可执行文件：{exe_path}", 8000)
             return
 
         subprocess.Popen([str(exe_path)], cwd=exe_path.parent)
-        self.statusBar().showMessage(f"Launched {item.name}.", 4000)
+        self.statusBar().showMessage(f"已启动 {item.name}。", 4000)
 
-    def _show_open_source_notices(self) -> None:
-        QMessageBox.information(self, "Open Source Notices", OPEN_SOURCE_NOTICE)
+    def _show_about(self) -> None:
+        show_about(self, APP_NAME, APP_ICON, APP_VERSION)
 
     @staticmethod
     def _tool_executable_path(item: ToolItem) -> Path:
@@ -337,7 +349,7 @@ class ToolboxWindow(QMainWindow):
 
 def main() -> int:
     app = QApplication(sys.argv)
-    app.setWindowIcon(QIcon())
+    app.setWindowIcon(asset_icon(APP_ICON))
     window = ToolboxWindow()
     window.show()
     return app.exec()

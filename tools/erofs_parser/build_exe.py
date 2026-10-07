@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import pathlib
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ PROJECT_ROOT = ROOT.parents[1]
 ENTRYPOINT = ROOT / "erofs_parser" / "__main__.py"
 BIN_DIR = ROOT / "bin"
 ICON = PROJECT_ROOT / "assets" / "icons" / "erofs-parser.ico"
+PYPROJECT = PROJECT_ROOT / "pyproject.toml"
 
 
 def run(command: list[str]) -> None:
@@ -40,6 +42,12 @@ def main() -> int:
             str(ROOT),
             "--icon",
             str(ICON),
+            # 窗口图标要在运行时从 assets/icons 读取，版本号从 pyproject.toml 读取，
+            # 两个文件都必须随程序分发。
+            "--add-data",
+            f"{ICON.parent}{os.pathsep}assets/icons",
+            "--add-data",
+            f"{PYPROJECT}{os.pathsep}.",
             str(ENTRYPOINT),
         ]
     )

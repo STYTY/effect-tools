@@ -19,7 +19,7 @@ def test_window_starts_with_all_tool_cards() -> None:
     _app()
     window = ToolboxWindow()
 
-    assert window.windowTitle() == "effect-tools"
+    assert window.windowTitle() == "effect-tools 工具箱"
     assert len(window.cards) == len(TOOLS)
     assert window.grid.count() == len(TOOLS)
 
@@ -30,9 +30,9 @@ def test_category_filter_updates_visible_cards() -> None:
     _app()
     window = ToolboxWindow()
 
-    window._filter_tools("File Parsing")
+    window._filter_tools("文件解析")
 
-    assert window.grid.count() == len(tools_for_category("File Parsing"))
+    assert window.grid.count() == len(tools_for_category("文件解析"))
 
     window.close()
 

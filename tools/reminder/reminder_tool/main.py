@@ -34,9 +34,16 @@ from reminder_tool.core import (
     remove_reminder,
     set_reminder_triggered,
 )
+from reminder_tool.icons import asset_icon
+from reminder_tool.notices import show_about
 
 
 VK_CONTROL = 0x11
+
+#: 窗口标题与「关于」对话框里显示的程序名。
+APP_NAME = "提醒工具"
+#: assets/icons 里对应的图标文件名（不含扩展名）。
+APP_ICON = "reminder-tool"
 
 
 class ReminderWindow(QMainWindow):
@@ -50,7 +57,8 @@ class ReminderWindow(QMainWindow):
         self.last_ctrl_press_ms = 0.0
         self.quitting = False
 
-        self.setWindowTitle("Reminder Tool")
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(asset_icon(APP_ICON))
         self.setMinimumSize(640, 460)
         self.normal_icon = self._make_icon("#2f80ed")
         self.alert_icon = self._make_icon("#f59e0b")
@@ -79,11 +87,9 @@ class ReminderWindow(QMainWindow):
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(12)
 
-        title = QLabel("Reminder Tool")
+        title = QLabel("提醒工具")
         title.setObjectName("title")
-        subtitle = QLabel(
-            "Use Hide to Tray for background reminders. Closing the window exits."
-        )
+        subtitle = QLabel("使用「隐藏到托盘」可在后台继续提醒；关闭窗口则直接退出。")
         subtitle.setObjectName("subtitle")
 
         self.time_input = QDateTimeEdit()
@@ -92,30 +98,33 @@ class ReminderWindow(QMainWindow):
         self.time_input.setDateTime(QDateTime.currentDateTime().addSecs(300))
 
         self.content_input = QLineEdit()
-        self.content_input.setPlaceholderText("Reminder content")
+        self.content_input.setPlaceholderText("提醒内容")
 
-        add_button = QPushButton("Add Reminder")
+        add_button = QPushButton("添加提醒")
         add_button.setObjectName("primaryButton")
         add_button.clicked.connect(self._add_reminder)
 
-        stop_button = QPushButton("Stop Flash")
+        stop_button = QPushButton("停止闪烁")
         stop_button.clicked.connect(self._stop_alerting)
 
-        done_button = QPushButton("Mark Done")
+        done_button = QPushButton("标记完成")
         done_button.clicked.connect(lambda: self._set_selected_triggered(True))
 
-        reopen_button = QPushButton("Reopen")
+        reopen_button = QPushButton("重新启用")
         reopen_button.clicked.connect(lambda: self._set_selected_triggered(False))
 
-        delete_button = QPushButton("Delete")
+        delete_button = QPushButton("删除")
         delete_button.setObjectName("dangerButton")
         delete_button.clicked.connect(self._delete_selected_reminder)
 
-        hide_button = QPushButton("Hide to Tray")
+        hide_button = QPushButton("隐藏到托盘")
         hide_button.clicked.connect(self.hide)
 
-        exit_button = QPushButton("Exit")
+        exit_button = QPushButton("退出")
         exit_button.clicked.connect(self._quit_application)
+
+        about_button = QPushButton("关于")
+        about_button.clicked.connect(self._show_about)
 
         form_row = QHBoxLayout()
         form_row.addWidget(self.time_input)
@@ -130,6 +139,7 @@ class ReminderWindow(QMainWindow):
         action_row.addWidget(stop_button)
         action_row.addWidget(hide_button)
         action_row.addWidget(exit_button)
+        action_row.addWidget(about_button)
 
         self.reminder_list = QListWidget()
 
@@ -142,15 +152,15 @@ class ReminderWindow(QMainWindow):
 
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(self.normal_icon, self)
-        self.tray.setToolTip("No active reminder")
+        self.tray.setToolTip("暂无提醒")
         self.tray.activated.connect(self._tray_activated)
 
         tray_menu = QMenu(self)
-        show_action = QAction("Show Reminder Tool", self)
+        show_action = QAction("显示提醒工具", self)
         show_action.triggered.connect(self._wake)
-        stop_action = QAction("Stop Flash", self)
+        stop_action = QAction("停止闪烁", self)
         stop_action.triggered.connect(self._stop_alerting)
-        quit_action = QAction("Exit", self)
+        quit_action = QAction("退出", self)
         quit_action.triggered.connect(self._quit_application)
         tray_menu.addAction(show_action)
         tray_menu.addAction(stop_action)
@@ -158,6 +168,9 @@ class ReminderWindow(QMainWindow):
         tray_menu.addAction(quit_action)
         self.tray.setContextMenu(tray_menu)
         self.tray.show()
+
+    def _show_about(self) -> None:
+        show_about(self, APP_NAME, APP_ICON)
 
     def _add_reminder(self) -> None:
         content = self.content_input.text().strip()
@@ -213,7 +226,7 @@ class ReminderWindow(QMainWindow):
     def _refresh_list(self) -> None:
         self.reminder_list.clear()
         for reminder in sorted(self.reminders, key=lambda item: item.due_at):
-            prefix = "Done" if reminder.triggered else "Pending"
+            prefix = "已完成" if reminder.triggered else "待提醒"
             item = QListWidgetItem(f"{prefix} | {reminder_preview(reminder)}")
             item.setData(Qt.ItemDataRole.UserRole, reminder.reminder_id)
             self.reminder_list.addItem(item)
@@ -260,7 +273,7 @@ class ReminderWindow(QMainWindow):
 
     def _refresh_tray_tooltip(self) -> None:
         if self.active_alerts:
-            self.tray.setToolTip("Reminder due: " + self.active_alerts[-1].content)
+            self.tray.setToolTip("提醒到期：" + self.active_alerts[-1].content)
             return
         self.tray.setToolTip(reminder_preview(next_reminder(self.reminders, datetime.now())))
 
@@ -374,6 +387,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setOrganizationName("STYTY")
     app.setApplicationName("effect-tools-reminder")
+    app.setWindowIcon(asset_icon(APP_ICON))
     app.setQuitOnLastWindowClosed(False)
     window = ReminderWindow()
     window.show()
