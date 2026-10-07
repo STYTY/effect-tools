@@ -108,7 +108,8 @@ class LibraryOps:
         rows = self.db.query(
             """
             SELECT d.id, d.abs_path, d.rel_path, d.title, d.status, d.size, d.front_matter,
-                   (SELECT COUNT(*) FROM chunks c WHERE c.doc_id = d.id) AS chunk_count
+                   (SELECT COUNT(*) FROM chunks c WHERE c.doc_id = d.id) AS chunk_count,
+                   (SELECT COUNT(*) FROM content_locks l WHERE l.document_id = d.id) AS locked_count
               FROM documents d WHERE d.id = ?
             """,
             (document_id,),
@@ -129,6 +130,10 @@ class LibraryOps:
             "status": row["status"],
             "size": row["size"],
             "chunk_count": row["chunk_count"],
+            # How many chunks of this document carry a review lock; the preview pane shows it so
+            # the user can see that the document is protected before wondering why a sync
+            # "did nothing".
+            "locked_count": row["locked_count"],
             "tags": tags if isinstance(tags, list) else [],
             "collections": self.db.collections_for_document(document_id),
         }

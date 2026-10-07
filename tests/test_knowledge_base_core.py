@@ -221,7 +221,7 @@ def test_editing_one_paragraph_reuses_the_other_chunks(db: Database, corpus: Pat
     assert document is not None
     before_ids = {chunk.sha256: chunk.id for chunk in db.chunks_for_document(document.id)}
 
-    edited = DOC_A.replace("只处理发生变化的文档", "只处理被修改过的文档")
+    edited = DOC_A.replace("只处理发生变化的文档", "只处理被修改的文档")
     write(corpus / "kb.md", edited)
     stats = sync_source(db, source_id, corpus, touch_source=False)
 
@@ -291,7 +291,7 @@ def test_partial_edit_keeps_vectors_reusable_by_content_hash(tmp_path: Path) -> 
         database.commit()
         assert database.stats()["embeddings"] == len(chunks)
 
-        write(root / "kb.md", DOC_A.replace("只处理发生变化的文档", "只处理被修改过的文档"))
+        write(root / "kb.md", DOC_A.replace("只处理发生变化的文档", "只处理被修改的文档"))
         sync_source(database, source_id, root, touch_source=False)
 
         # Only the edited chunk changed content; the untouched clauses still resolve.

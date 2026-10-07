@@ -1,0 +1,224 @@
+"""The 「变更提案」 dialog: review a gated change before it becomes the library's content.
+
+Structure follows the filing-suggestion dialog on purpose - one tree, a checkbox per row, one
+button per verdict - because the two dialogs ask the user the same kind of question ("accept this,
+or not?") and a second interaction idiom would only have to be learned twice.
+
+The one thing this dialog adds is the comparison: the stored text and the proposed text are shown
+side by side and read-only, so a decision is made by looking at the change rather than by trusting
+a summary line. Accept/reject themselves go to the backend (acceptance rewrites bodies and
+rebuilds the index), and the reply carries the remaining queue, so the dialog redraws from the
+answer instead of guessing.
+
+The same module owns the preview pane's lock button, because locking is the action that *creates*
+the situation this dialog reviews: you lock what you have read, and everything else follows.
+"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QPlainTextEdit,
+    QPushButton,
+    QSplitter,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from knowledge_base.ui.constants import ROLE_ID
+
+
+class ReviewMixin:
+    """Shows the pending change proposals and sends the accepted/rejected ones back."""
+
+    # ---------------------------------------------------------------- preview locks
+
+    def _toggle_chunk_lock(self) -> None:
+        """Lock (or unlock) the chunk the backend named for the open document.
+
+        One chunk at a time on purpose: the lock means "I have read and approved *this* text", so
+        it has to point at a chunk the user is actually looking at. ``list_locks`` supplies both
+        the id and which way the toggle should go, and it reports the next unlocked chunk after
+        each change - so repeated clicks walk through the document.
+        """
+        chunk_id = getattr(self, "_lock_target_chunk_id", None)
+        if not chunk_id:
+            self.statusBar().showMessage("请先打开一篇文档。", 5000)
+            return
+        document = self._current_document or {}
+        if getattr(self, "_lock_target_locked", False):
+            self._submit("unlock_chunk", "unlock_chunk", chunk_id=int(chunk_id))
+        else:
+            self._submit(
+                "lock_chunk",
+                "lock_chunk",
+                chunk_id=int(chunk_id),
+                document_id=int(document.get("id") or 0),
+            )
+
+    # ------------------------------------------------------------ change proposals
+
+    def open_proposals(self) -> None:
+        """Open (or re-raise) the review dialog and refresh its list."""
+        self._submit("list_proposals", "list_proposals", status="pending")
+        self.run_light("proposal_counts")
+        if self.proposals_dialog is not None and self.proposals_dialog.isVisible():
+            self.proposals_dialog.raise_()
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("变更提案")
+        dialog.resize(1120, 720)
+        dialog.setMinimumSize(880, 560)
+
+        self.proposals_list = QTreeWidget()
+        self.proposals_list.setHeaderLabels(["接受", "文档", "类型", "变化", "时间"])
+        self.proposals_list.setRootIsDecorated(False)
+        self.proposals_list.setColumnWidth(0, 52)
+        self.proposals_list.setColumnWidth(1, 300)
+        self.proposals_list.setColumnWidth(2, 120)
+        self.proposals_list.setColumnWidth(3, 160)
+        self.proposals_list.currentItemChanged.connect(self._show_proposal)
+
+        previous_label = QLabel("当前内容（库中已检阅版本）")
+        previous_label.setObjectName("sectionLabel")
+        self.proposal_previous = QPlainTextEdit()
+        self.proposal_previous.setReadOnly(True)
+        self.proposal_previous.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        proposed_label = QLabel("提案内容（尚未写入）")
+        proposed_label.setObjectName("sectionLabel")
+        self.proposal_proposed = QPlainTextEdit()
+        self.proposal_proposed.setReadOnly(True)
+        self.proposal_proposed.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+
+        # Two plain panels inside a splitter: the comparison is the whole point, so neither side
+        # may collapse when the dialog is resized.
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.addWidget(previous_label)
+        left_layout.addWidget(self.proposal_previous, 1)
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.addWidget(proposed_label)
+        right_layout.addWidget(self.proposal_proposed, 1)
+        comparison = QSplitter(Qt.Orientation.Horizontal)
+        comparison.addWidget(left)
+        comparison.addWidget(right)
+        comparison.setSizes([560, 560])
+
+        self.proposal_hint = QLabel("等待审阅。")
+        self.proposal_hint.setObjectName("subtitleSmall")
+        self.proposal_hint.setWordWrap(True)
+
+        accept_all = QPushButton("全部接受")
+        accept_all.setObjectName("primaryButton")
+        accept_all.clicked.connect(lambda: self._apply_proposals(all_of=True, accept=True))
+        accept_checked = QPushButton("接受所选")
+        accept_checked.clicked.connect(lambda: self._apply_proposals(all_of=False, accept=True))
+        reject_checked = QPushButton("拒绝所选")
+        reject_checked.clicked.connect(lambda: self._apply_proposals(all_of=False, accept=False))
+        close = QPushButton("关闭")
+        close.clicked.connect(dialog.close)
+        buttons = QHBoxLayout()
+        buttons.addWidget(accept_all)
+        buttons.addWidget(accept_checked)
+        buttons.addWidget(reject_checked)
+        buttons.addStretch()
+        buttons.addWidget(close)
+
+        note = QLabel(
+            "已检阅的内容不会被静默覆盖：源文件或智能体的改动会先出现在这里。"
+            "接受会写入新内容并按新哈希重新锁定；拒绝则保持现状，且同一条提案不会再次出现。"
+        )
+        note.setObjectName("subtitle")
+        note.setWordWrap(True)
+
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(note)
+        layout.addWidget(self.proposals_list, 2)
+        layout.addWidget(comparison, 3)
+        layout.addWidget(self.proposal_hint)
+        layout.addLayout(buttons)
+
+        self.proposals_dialog = dialog
+        self._render_proposals({"proposals": list(self._proposals), "counts": self._proposal_counts})
+        dialog.show()
+
+    def _show_proposal(self, current: QTreeWidgetItem | None, _previous: QTreeWidgetItem | None) -> None:
+        """Fill the comparison panes from the selected row."""
+        if current is None:
+            return
+        entry = self._proposal_by_id.get(int(current.data(0, ROLE_ID) or -1))
+        if entry is None:
+            return
+        self.proposal_previous.setPlainText(entry.get("previous_text") or "")
+        self.proposal_proposed.setPlainText(entry.get("proposed_text") or "")
+        summary = entry.get("summary") or {}
+        self.proposal_hint.setText(
+            f"#{entry['id']} · {entry['document_title']} · {entry['kind_label']}（{entry['source_label']}）"
+            f" · +{summary.get('added_lines', 0)} / -{summary.get('removed_lines', 0)} 行"
+            + (f"\n{entry['title']}" if entry.get("title") else "")
+        )
+
+    def _apply_proposals(self, *, all_of: bool, accept: bool) -> None:
+        """Send the verdict. Acceptance is heavy; rejection is a couple of UPDATEs."""
+        ids = []
+        if not all_of:
+            for index in range(self.proposals_list.topLevelItemCount()):
+                item = self.proposals_list.topLevelItem(index)
+                if item.checkState(0) == Qt.CheckState.Checked:
+                    ids.append(int(item.data(0, ROLE_ID)))
+        if not all_of and not ids:
+            self.statusBar().showMessage("没有勾选任何提案。", 5000)
+            return
+        if accept:
+            self.run_heavy("accept_proposals", ids=ids)
+        else:
+            self._submit("reject_proposals", "reject_proposals", ids=ids)
+
+    def _render_proposals(self, payload: dict) -> None:
+        self._proposals = list((payload or {}).get("proposals") or [])
+        self._proposal_by_id = {int(entry["id"]): entry for entry in self._proposals}
+        counts = (payload or {}).get("counts") or self._proposal_counts or {}
+        self._render_proposal_count(counts)
+        if getattr(self, "proposals_list", None) is None:
+            return
+        self.proposals_list.clear()
+        for entry in self._proposals:
+            summary = entry.get("summary") or {}
+            item = QTreeWidgetItem(
+                [
+                    "",
+                    entry["document_title"] or entry["rel_path"],
+                    entry["kind_label"],
+                    f"+{summary.get('added_lines', 0)} / -{summary.get('removed_lines', 0)} 行",
+                    entry["created_at"],
+                ]
+            )
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(0, Qt.CheckState.Checked)
+            item.setData(0, ROLE_ID, entry["id"])
+            item.setToolTip(1, entry["rel_path"])
+            item.setToolTip(4, entry.get("title") or "")
+            self.proposals_list.addTopLevelItem(item)
+        if self.proposals_list.topLevelItemCount():
+            self.proposals_list.setCurrentItem(self.proposals_list.topLevelItem(0))
+        else:
+            self.proposal_previous.setPlainText("")
+            self.proposal_proposed.setPlainText("")
+            self.proposal_hint.setText("没有待审阅的变更提案。")
+
+    def _render_proposal_count(self, counts: dict) -> None:
+        self._proposal_counts = counts if isinstance(counts, dict) else {}
+        pending = int(self._proposal_counts.get("pending") or 0)
+        if getattr(self, "proposal_button", None) is not None:
+            self.proposal_button.setText(f"变更提案 ({pending})" if pending else "变更提案")
+        if getattr(self, "proposal_hint", None) is not None and not self._proposals:
+            self.proposal_hint.setText("没有待审阅的变更提案。")

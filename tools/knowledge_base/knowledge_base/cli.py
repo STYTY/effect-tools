@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 from knowledge_base.embed import DEFAULT_MODEL, MODEL_CATALOG, Embedder, spec_for
+from knowledge_base.proposals import content_sha
 from knowledge_base.search import hybrid_search
 from knowledge_base.store import Database, default_db_path
 from knowledge_base.sync import embed_missing_chunks, purge_deleted, sync_source
@@ -266,6 +267,82 @@ def selftest(
                 not totals.get("added") and not totals.get("updated") and not totals.get("embedded", 0)
             )
 
+            # The review gate, end to end and against real files: lock a chunk, change the
+            # document on disk, re-import the *same* corpus and prove the approved body survived
+            # while the edit became a proposal. Accepting it through the service operation must
+            # then write the new text, re-lock the chunk at the new hash and leave a new marker
+            # findable by search - which is the whole promise of review-gated content.
+            corpus_root = Path(corpus)
+            corpus_file = next(
+                (item for item in sorted(corpus_root.rglob("*.md")) if item.is_file()), None
+            )
+            # A direct read-only connection to the same database: the worker is the writer, so
+            # this exists only to look at what it actually stored.
+            inspector = Database(Path(report["db_path"]))
+            stored = None
+            target_chunk = None
+            if corpus_file is not None:
+                stored = inspector.document_by_path(str(corpus_file.resolve()))
+            if stored is not None:
+                target_chunk = next(iter(inspector.chunks_for_document(stored.id)), None)
+            if target_chunk is None:
+                report["review_gate"] = {"skipped": "语料里没有可用的文本块"}
+            else:
+                call(
+                    "lock_chunk",
+                    chunk_id=target_chunk.id,
+                    document_id=stored.id,
+                    note="selftest",
+                )
+                locked_sha = target_chunk.sha256
+                original_body = target_chunk.body
+                new_body = "自检替换后的正文段落，用于验证审阅门控。"
+                original_text = corpus_file.read_text(encoding="utf-8", errors="replace")
+                corpus_file.write_text(
+                    original_text.replace(original_body, new_body), encoding="utf-8"
+                )
+                try:
+                    third = call("import", roots=[str(corpus)])
+                    gate = (call("list_proposals").get("proposals")) or []
+                    body_after_sync = inspector.query(
+                        "SELECT body FROM chunks WHERE id = ?", (target_chunk.id,)
+                    )[0]["body"]
+                    locked_after_sync = inspector.query(
+                        "SELECT content_sha256 FROM content_locks WHERE chunk_id = ?",
+                        (target_chunk.id,),
+                    )
+                    accepted = call("accept_proposals", ids=[])
+                    body_after_accept = inspector.query(
+                        "SELECT body FROM chunks WHERE id = ?", (target_chunk.id,)
+                    )[0]["body"]
+                    lock_after_accept = inspector.query(
+                        "SELECT content_sha256 FROM content_locks WHERE chunk_id = ?",
+                        (target_chunk.id,),
+                    )
+                    found = call("search", query=new_body, mode="fts", limit=5)
+                    report["review_gate"] = {
+                        "chunk_id": target_chunk.id,
+                        "proposed": (third.get("totals") or {}).get("proposed"),
+                        "proposals": len(gate),
+                        "proposal_kind": gate[0]["kind"] if gate else "",
+                        "accepted": accepted.get("applied"),
+                        "body_unchanged": body_after_sync == original_body,
+                        "lock_unchanged": bool(locked_after_sync)
+                        and locked_after_sync[0]["content_sha256"] == locked_sha,
+                        "body_after_accept": body_after_accept == new_body,
+                        "lock_after_accept": bool(lock_after_accept)
+                        and lock_after_accept[0]["content_sha256"] == content_sha(new_body),
+                        "searchable": any(
+                            hit["chunk_id"] == target_chunk.id
+                            for hit in (found.get("hits") or [])
+                        ),
+                    }
+                finally:
+                    # Put the corpus back, whatever happened: the rest of the selftest imports it
+                    # again and must see the file it started with.
+                    corpus_file.write_text(original_text, encoding="utf-8")
+            inspector.close()
+
         report["collections"] = [
             {"name": row.get("name"), "kind": row.get("kind"), "doc_count": row.get("doc_count")}
             for row in call("list_collections")
@@ -319,6 +396,11 @@ def selftest(
                                 "summary": "预置自检摘要",
                                 "tags": ["自检", "收件箱"],
                                 "labels": [],
+                                # The agent's enrichment is the second producer into the review
+                                # queue; it must land as a proposal, never as a write.
+                                "enrich": [
+                                    {"title": "自检补充", "text": "自检补充文本：审阅门控的提案来源。"}
+                                ],
                             }
                         ]
                     },
@@ -331,6 +413,7 @@ def selftest(
                 "tasks": len(tasks),
                 "archived": collected.get("tasks"),
                 "facets": collected.get("facets"),
+                "proposals": collected.get("proposals"),
                 "moved": not task.exists(),
             }
         shutil.rmtree(queue, ignore_errors=True)
@@ -372,6 +455,16 @@ def selftest(
         report["cancel_handled"] = reply.get("kind") in ("result", "error")
         report["worker_alive_after_cancel"] = bool(process.is_alive())
 
+        review = report.get("review_gate") or {}
+        report["review_gate_ok"] = bool(
+            review.get("proposals")
+            and review.get("body_unchanged")
+            and review.get("lock_unchanged")
+            and review.get("body_after_accept")
+            and review.get("lock_after_accept")
+            and review.get("searchable")
+        ) or bool(review.get("skipped"))  # a corpus with no chunks cannot exercise the gate
+
         report["ok"] = (
             bool(report.get("worker_ready"))
             and bool(report.get("model_loaded", {}).get("dim"))
@@ -381,6 +474,7 @@ def selftest(
             and int((report.get("analyze") or {}).get("facets") or 0) > 0
             and bool((report.get("inbox") or {}).get("moved"))
             and bool(report.get("recent"))
+            and bool(report.get("review_gate_ok"))
             and any(entry["count"] for entry in hits.values())  # type: ignore[union-attr]
         )
     except Exception as exc:  # noqa: BLE001 - the report must capture the failure

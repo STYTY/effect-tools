@@ -80,6 +80,14 @@ RESPONSE_SCHEMA: dict = {
                             "required": ["label"],
                         },
                     },
+                    "enrich": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {"title": {"type": "string"}, "text": {"type": "string"}},
+                            "required": ["text"],
+                        },
+                    },
                 },
                 "required": ["id"],
             },
@@ -141,6 +149,10 @@ def build_prompt(documents: list[dict], *, labels: list[str] | None = None) -> s
         "Field rules: keep every document id from the input; summary is one sentence; tags are",
         "short topical keywords; entities are concrete facts (systems, versions, files, dates,",
         "people); labels MUST be chosen from the candidate list below with a score of 0..1.",
+        "enrich carries *suggested extra content* for a document - one object per addition, with",
+        "a short title and the text itself. Never use enrich to rewrite or correct the document:",
+        'it is a proposal the user reviews, e.g. {"id": 12, "enrich": [{"title": "补充说明",',
+        '"text": "…"}]}.',
         "Omit any field you cannot fill.",
     ]
     if labels:
@@ -381,7 +393,10 @@ def describe_contract() -> str:
         "  程序下次运行时自动吸收。OpenCode 改命令行也不影响，人手写 JSON 也行。\n"
         "命令方式（可选，方便一键跑）：opencode -p {prompt} -f json -q ／ 其他 CLI 用 {prompt} 占位。\n"
         "结果格式：{\"documents\":[{\"id\":1,\"summary\":\"…\",\"tags\":[\"…\"],"
-        "\"entities\":[{\"label\":\"…\",\"value\":\"…\"}],\"labels\":[{\"label\":\"运维\",\"score\":0.9}]}]}"
+        "\"entities\":[{\"label\":\"…\",\"value\":\"…\"}],\"labels\":[{\"label\":\"运维\",\"score\":0.9}]}]}\n"
+        "想提议补充正文时用 enrich："
+        "{\"documents\":[{\"id\":12,\"enrich\":[{\"title\":\"补充说明\",\"text\":\"…\"}]}]}"
+        "——它不会直接改写文档，而是变成一条由用户审阅的「变更提案」。"
     )
 
 
@@ -429,7 +444,8 @@ def _task_readme(task: str, labels: list[str], document_ids: list[int], output: 
       "summary": "一句话摘要",
       "tags": ["主题关键词", "另一个关键词"],
       "entities": [{{"label": "系统", "value": "effect-tools"}}, {{"label": "版本", "value": "v1.2.0"}}],
-      "labels": [{{"label": "{labels[0] if labels else '分类名'}", "score": 0.9}}]
+      "labels": [{{"label": "{labels[0] if labels else '分类名'}", "score": 0.9}}],
+      "enrich": [{{"title": "补充说明", "text": "你建议补充进这篇文档的正文内容……"}}]
     }}
   ]
 }}
@@ -441,6 +457,10 @@ def _task_readme(task: str, labels: list[str], document_ids: list[int], output: 
 - `summary` 一句话；`tags` 3–6 个短关键词；`entities` 填具体事实（系统、版本、文件、日期、人名）
 - `labels` **只能从下面这个候选列表里选**，`score` 取 0–1：
 {chr(10).join("  - " + label for label in labels) if labels else "  （本次没有候选分类，可省略 labels 字段）"}
+- `enrich` 用来**提议补充正文**，每条一个 `{{"title", "text"}}`。它**不会直接改写文档**：
+  会变成一条「变更提案」，由用户在界面里逐条审阅，接受后才写入并锁定，拒绝则什么都不会发生。
+  例：`{{"documents": [{{"id": 12, "enrich": [{{"title": "补充说明", "text": "…"}}]}}]}}`
+  请只写你确实有把握的补充；不要用 `enrich` 删改原文。
 - 填不出来的字段就省略，不要编造
 - 直接写 JSON 文件即可；也可以在 `{RESULT_DIRNAME}/` 下按文档编号分别写 `<id>.json`（程序两种都接受）
 

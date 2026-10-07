@@ -28,11 +28,18 @@ from knowledge_base.service import BackendService  # noqa: E402
 
 #: The cost class every operation must have. This is the specification, deliberately written out
 #: again: if the decorator loses a ``heavy=True``, a long job silently becomes a main-loop job.
+#:
+#: ``accept_proposals`` joined the heavy set with the review gate: accepting a proposal rewrites
+#: chunk bodies, rebuilds the full-text index and re-locks the accepted chunks, so it is the same
+#: kind of work as ``apply_suggestions`` - it must run on the worker's heavy thread, where the
+#: progress bar and the cancel button already exist, and never on the main loop that answers
+#: light requests.
 EXPECTED_HEAVY = {
     "load_model",
     "import",
     "analyze",
     "apply_suggestions",
+    "accept_proposals",
     "rebuild_fts",
     "purge",
     "vacuum",

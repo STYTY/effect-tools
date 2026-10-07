@@ -15,6 +15,8 @@ module               responsibility
 ``seeds``            seed examples for a category
 ``analysis``         the analysis command and its facet/queue readouts
 ``suggestions``      the filing-suggestion dialog
+``review``           the change-proposal dialog (the review gate's front end)
+``help``             the in-app help dialog over ``knowledge_base.help``
 ``settings``         ``SettingsDialog`` and the model/backend lifecycle
 ``tasks``            heavy operations, cancellation and their completion reports
 ``window``           ``KnowledgeBaseWindow``: state, signal wiring, request lifecycle
@@ -41,6 +43,8 @@ __all__ = [
     "seeds",
     "analysis",
     "suggestions",
+    "review",
+    "help",
     "settings",
     "tasks",
     "window",

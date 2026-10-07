@@ -83,7 +83,12 @@ try {
     if ($BundleModel) { $arguments += "/DBUNDLEMODEL" }
     if ($Fast) { $arguments += "/DFAST" }
     $arguments += $definition
+    # Reported, not guessed: makensis is the slow half of a release (measured ~94 s with LZMA
+    # and ~67 s with the zlib switch, on a 564 MB payload), so every build records its time.
+    $watch = [Diagnostics.Stopwatch]::StartNew()
     & $MakeNsisPath @arguments
+    $watch.Stop()
+    Write-Host ("makensis finished in {0:N1}s" -f $watch.Elapsed.TotalSeconds)
     if ($LASTEXITCODE -ne 0) {
         throw "NSIS failed with exit code $LASTEXITCODE."
     }

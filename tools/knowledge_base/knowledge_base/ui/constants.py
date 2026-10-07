@@ -52,7 +52,21 @@ ROLE_ID = Qt.ItemDataRole.UserRole + 1     # collection id or document id
 ROLE_TAG = Qt.ItemDataRole.UserRole + 2    # tag name for tag nodes
 ROLE_INDEX = Qt.ItemDataRole.UserRole + 3  # index into the current hit/document list
 
-HEAVY_OPS = {"load_model", "import", "rebuild_fts", "purge", "vacuum", "reindex_vectors"}
+HEAVY_OPS = {
+    "load_model",
+    "import",
+    "rebuild_fts",
+    "purge",
+    "vacuum",
+    "reindex_vectors",
+    # The two heavy operations that are not maintenance: they run over many documents and report
+    # progress, so the window must treat them as busy-state jobs (this set is what decides that,
+    # and ``_build_finish_handlers`` derives its "task finished" handler from it too).
+    "analyze",
+    "apply_suggestions",
+    "accept_proposals",
+    "export_model_pack",
+}
 
 # A modal dialog needs a human. When the window runs offscreen (automated verification) a
 # modal box blocks the event loop until something is clicked that never will be, so error

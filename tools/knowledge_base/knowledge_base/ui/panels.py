@@ -95,6 +95,12 @@ class PanelsMixin:
         self.model_chip = QPushButton("模型：查询中…")
         self.model_chip.setObjectName("primaryButton")
         self.model_chip.clicked.connect(self._on_model_chip)
+        # Help sits next to the other dialogs; ghostButton keeps it visually secondary to the
+        # model chip, which is the one control a first-time user should press.
+        help_button = QPushButton("帮助")
+        help_button.setObjectName("ghostButton")
+        help_button.setToolTip("使用帮助（F1）")
+        help_button.clicked.connect(self.open_help)
         settings = QPushButton("设置")
         settings.clicked.connect(self.open_settings)
         db_button = QPushButton("更换数据库…")
@@ -103,6 +109,7 @@ class PanelsMixin:
         row = QHBoxLayout(header)
         row.setContentsMargins(18, 14, 18, 14)
         row.addLayout(group, 1)
+        row.addWidget(help_button)
         row.addWidget(self.model_chip)
         row.addWidget(settings)
         row.addWidget(db_button)
@@ -133,6 +140,11 @@ class PanelsMixin:
         self.suggestion_button.clicked.connect(self.open_suggestions)
         row.addWidget(self.suggestion_button)
         self.buttons.append(self.suggestion_button)
+        # Count comes from the backend (proposal_counts); refresh_all keeps it current.
+        self.proposal_button = QPushButton("变更提案")
+        self.proposal_button.clicked.connect(self.open_proposals)
+        row.addWidget(self.proposal_button)
+        self.buttons.append(self.proposal_button)
         add("刷新", self.refresh_all)
         row.addStretch()
         self.scope_label = QLabel("检索范围：全部文档")
@@ -295,6 +307,11 @@ class PanelsMixin:
         self.doc_title.setObjectName("title")
         self.preview_info = QLabel("-")
         self.preview_info.setObjectName("subtitle")
+        # How much of this document is review-locked. Without it, a sync that refuses to write an
+        # approved chunk looks like a sync that silently did nothing.
+        self.lock_label = QLabel("")
+        self.lock_label.setObjectName("subtitleSmall")
+        self.lock_label.setVisible(False)
         self.facets_label = QLabel("")
         self.facets_label.setObjectName("subtitleSmall")
         self.facets_label.setWordWrap(True)
@@ -303,6 +320,15 @@ class PanelsMixin:
         previous.clicked.connect(lambda: self._step_document(-1))
         following = QPushButton("下一篇")
         following.clicked.connect(lambda: self._step_document(1))
+        # Reviewing a chunk is what protects it from being overwritten by the next sync, so the
+        # action lives next to the reading controls: you lock what you have just read. Repeated
+        # clicks walk through the document, one chunk at a time.
+        self.lock_button = QPushButton("锁定检阅")
+        self.lock_button.setToolTip(
+            "逐个文本块标记「已检阅」：已检阅的内容不会被增量同步静默覆盖，改动会变成「变更提案」。"
+            "全部标记完之后，这个按钮会变成「取消锁定」。"
+        )
+        self.lock_button.clicked.connect(self._toggle_chunk_lock)
         self.view_toggle = QPushButton("显示源码")
         self.view_toggle.clicked.connect(self._toggle_preview_mode)
         open_button = QPushButton("用系统默认程序打开")
@@ -314,6 +340,7 @@ class PanelsMixin:
         buttons = QHBoxLayout()
         buttons.addWidget(previous)
         buttons.addWidget(following)
+        buttons.addWidget(self.lock_button)
         buttons.addWidget(self.view_toggle)
         buttons.addWidget(open_button)
         buttons.addStretch()
@@ -324,6 +351,7 @@ class PanelsMixin:
         layout.addLayout(header)
         layout.addWidget(self.preview, 1)
         layout.addWidget(self.preview_info)
+        layout.addWidget(self.lock_label)
         layout.addWidget(self.facets_label)
         layout.addLayout(buttons)
         return panel

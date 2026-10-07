@@ -28,7 +28,9 @@ class MaintenanceOps:
             if not root.exists():
                 raise ValueError(f"路径不存在：{root}")
 
-        totals = {"added": 0, "updated": 0, "deleted": 0, "renamed": 0, "skipped": 0}
+        # ``proposed`` counts the locked chunks a sync refused to overwrite: the edits now waiting
+        # for review. It is carried separately from ``updated`` so the import summary can say so.
+        totals = {"added": 0, "updated": 0, "deleted": 0, "renamed": 0, "skipped": 0, "proposed": 0}
         summary: list[str] = []
 
         for root in roots:

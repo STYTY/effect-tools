@@ -132,6 +132,36 @@ class AgentOps:
         self.db.replace_facets(target, int(document_id), [*existing, *fresh])
         return len(fresh)
 
+    def _absorb_agent_enrichment(self, document_id: int, payload: dict) -> int:
+        """Queue the agent's ``enrich`` entries as review proposals; never write content.
+
+        Why this exists: an agent knows nothing about which paragraphs the user has already read
+        and approved, so letting it append text directly would be exactly the silent overwrite the
+        review gate forbids. The entries therefore become proposals (``agent_enrich``), which the
+        user accepts or rejects in the 「变更提案」 dialog; acceptance is what creates the chunk.
+
+        Returns how many *new* proposals were queued: the same agent output absorbed twice is a
+        no-op, which is what keeps draining the inbox on every start-up safe.
+        """
+        from knowledge_base import proposals
+
+        queued = 0
+        for entry in proposals.normalize_enrichment(payload.get("enrich")):
+            if (
+                proposals.add_proposal(
+                    self.db,
+                    document_id=int(document_id),
+                    chunk_id=None,  # no target row: acceptance appends the text as a new chunk
+                    text=entry["text"],
+                    kind=proposals.KIND_ENRICH,
+                    source=proposals.SOURCE_AGENT,
+                    title=entry.get("title"),
+                )
+                is not None
+            ):
+                queued += 1
+        return queued
+
     @op("collect_agent_results")
     def _op_collect_agent_results(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
         """Absorb whatever agents wrote, then archive each task under ``processed/``.
@@ -144,7 +174,7 @@ class AgentOps:
         base = self._queue_base()
         labels = [row.name for row in self.db.list_collections()]
         tasks = agent.pending_tasks(base)
-        documents_merged = facets_merged = archived = 0
+        documents_merged = facets_merged = archived = proposals_queued = 0
         skipped: list[str] = []
 
         for index, folder in enumerate(tasks, start=1):
@@ -164,6 +194,7 @@ class AgentOps:
                 if merged:
                     facets_merged += merged
                     documents_merged += 1
+                proposals_queued += self._absorb_agent_enrichment(document_id, entry)
             destination = agent.queue_root(base) / agent.PROCESSED_DIRNAME / folder.name
             destination.parent.mkdir(parents=True, exist_ok=True)
             if destination.exists():
@@ -173,6 +204,7 @@ class AgentOps:
         return {
             "documents": documents_merged,
             "facets": facets_merged,
+            "proposals": proposals_queued,
             "tasks": archived,
             "skipped": skipped,
             "queue": str(agent.queue_root(base)),

@@ -18,6 +18,7 @@ from knowledge_base.ops.library import LibraryOps
 from knowledge_base.ops.maintenance import MaintenanceOps
 from knowledge_base.ops.model import ModelOps
 from knowledge_base.ops.registry import HEAVY_OPS, LIGHT_OPS, OPS, Operation, Progress, op
+from knowledge_base.ops.review import ReviewOps
 
 __all__ = [
     "OPS",
@@ -31,5 +32,6 @@ __all__ = [
     "ModelOps",
     "Operation",
     "Progress",
+    "ReviewOps",
     "op",
 ]

@@ -38,6 +38,7 @@ from knowledge_base.ops import (
     LibraryOps,
     MaintenanceOps,
     ModelOps,
+    ReviewOps,
 )
 from knowledge_base.ops.registry import HEAVY_OPS, LIGHT_OPS, OPS, Progress
 from knowledge_base.store import Database, default_db_path
@@ -50,7 +51,9 @@ def _noop(done: int, total: int, text: str) -> None:  # pragma: no cover - trivi
     return None
 
 
-class BackendService(LibraryOps, BrowseOps, AnalysisOps, AgentOps, ModelOps, MaintenanceOps):
+class BackendService(
+    LibraryOps, BrowseOps, AnalysisOps, AgentOps, ModelOps, MaintenanceOps, ReviewOps
+):
     """Owns the database connection, the embedding model and the import pipeline."""
 
     # ------------------------------------------------------------------ state

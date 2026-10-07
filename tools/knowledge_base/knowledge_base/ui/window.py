@@ -28,8 +28,10 @@ from knowledge_base.store import default_db_path
 from knowledge_base.ui.analysis import AnalysisMixin
 from knowledge_base.ui.browse import BrowseMixin
 from knowledge_base.ui.constants import HEADLESS, HEAVY_OPS, asset_icon
+from knowledge_base.ui.help import HelpMixin
 from knowledge_base.ui.panels import PanelsMixin
 from knowledge_base.ui.preview import PreviewMixin
+from knowledge_base.ui.review import ReviewMixin
 from knowledge_base.ui.seeds import SeedsMixin
 from knowledge_base.ui.settings import SettingsDialog, SettingsMixin
 from knowledge_base.ui.suggestions import SuggestionsMixin
@@ -46,6 +48,8 @@ class KnowledgeBaseWindow(
     SeedsMixin,
     AnalysisMixin,
     SuggestionsMixin,
+    ReviewMixin,
+    HelpMixin,
     SettingsMixin,
     QMainWindow,
 ):
@@ -83,6 +87,16 @@ class KnowledgeBaseWindow(
         self._tree_dirty = False
         self.suggestion_dialog = None
         self.suggestion_list = None
+        self.proposals_dialog = None
+        self.proposals_list = None
+        self._proposals: list[dict] = []
+        self._proposal_by_id: dict[int, dict] = {}
+        self._proposal_counts: dict = {}
+        self.help_dialog = None
+        self.help_browser = None
+        self.help_jump = None
+        self._lock_target_chunk_id: int | None = None
+        self._lock_target_locked = False
         self.facets_ready = False
         self._seed_counts: dict[int, int] = {}
         self._seed_rows: dict[int, list] = {}
@@ -156,6 +170,7 @@ class KnowledgeBaseWindow(
             ("Ctrl+F", self._focus_search),
             ("Esc", self._clear_search),
             ("F5", self.refresh_all),
+            ("F1", self.open_help),
             ("Alt+Right", lambda: self._step_document(1)),
             ("Alt+Left", lambda: self._step_document(-1)),
             ("Ctrl+E", lambda: self.browse()),
@@ -270,6 +285,9 @@ class KnowledgeBaseWindow(
         self._submit("tags", "browse_tags")
         self._submit("recent", "recent_documents", limit=100)
         self._submit("suggestions", "list_suggestions", status="pending")
+        # The 「变更提案 (N)」 counter: one query, refreshed here and after every accept/reject -
+        # never polled, because the number only moves when this window or the gate changes it.
+        self.run_light("proposal_counts")
         self.run_light("agent_queue")
         self.run_light("seed_counts")
 
@@ -320,10 +338,17 @@ class KnowledgeBaseWindow(
             "sources": self._finish_sources,
             "model_status": self._finish_model_status,
             "read_file": self._finish_read_file,
+            "list_locks": self._finish_document_locks,
             "analyze": self._finish_analyze,
             "suggestions": self._finish_suggestions,
             "list_suggestions": self._finish_suggestions,
             "apply_suggestions": self._finish_apply_suggestions,
+            "list_proposals": self._finish_proposals,
+            "proposal_counts": self._finish_proposal_counts,
+            "accept_proposals": self._finish_accept_proposals,
+            "reject_proposals": self._finish_reject_proposals,
+            "lock_chunk": self._finish_chunk_lock,
+            "unlock_chunk": self._finish_chunk_lock,
             "export_agent_tasks": self._finish_export_agent_tasks,
             "collect_agent_results": self._finish_collect_agent_results,
             "agent_queue": self._finish_agent_queue,
@@ -382,6 +407,23 @@ class KnowledgeBaseWindow(
 
     def _finish_read_file(self, _purpose: str, _rid: int, data: object) -> None:
         self._render_preview(data if isinstance(data, dict) else {})
+        # Ask which chunks of the document just opened are review-locked. One query per document
+        # the user actually looks at, never a poll.
+        document = self._current_document or {}
+        if document.get("id"):
+            self._submit("list_locks", "list_locks", document_id=int(document["id"]))
+
+    def _finish_document_locks(self, _purpose: str, _rid: int, data: object) -> None:
+        payload = data if isinstance(data, dict) else {}
+        count = int(payload.get("count") or 0)
+        if count:
+            self.lock_label.setText(f"🔒 已锁定 · 已检阅 {count} 处")
+        self.lock_label.setVisible(bool(count))
+        # State for the preview pane's lock button: which chunk it acts on, and which way.
+        self._lock_target_chunk_id = payload.get("target_chunk_id")
+        self._lock_target_locked = bool(payload.get("target_locked"))
+        self.lock_button.setEnabled(bool(self._lock_target_chunk_id))
+        self.lock_button.setText("取消锁定" if self._lock_target_locked else "锁定检阅")
 
     def _finish_analyze(self, _purpose: str, _rid: int, data: object) -> None:
         self._show_task_report(
@@ -405,6 +447,45 @@ class KnowledgeBaseWindow(
         )
         self.refresh_all()
 
+    # ------------------------------------------------------- change proposals
+
+    def _finish_proposals(self, _purpose: str, _rid: int, data: object) -> None:
+        self._render_proposals(data if isinstance(data, dict) else {})
+
+    def _finish_proposal_counts(self, _purpose: str, _rid: int, data: object) -> None:
+        self._render_proposal_count((data or {}).get("counts") if isinstance(data, dict) else {})
+
+    def _finish_accept_proposals(self, _purpose: str, _rid: int, data: object) -> None:
+        payload = data if isinstance(data, dict) else {}
+        failures = payload.get("failures") or []
+        self._render_proposals(payload)
+        self._show_task_report(
+            "变更提案已处理",
+            f"应用 {payload.get('applied', 0)} 条（其中新建文本块 {payload.get('created_chunks', 0)} 个）。"
+            + (f"\n未处理：{'；'.join(str(item) for item in failures)}" if failures else ""),
+        )
+        # Accepted content is new content: the browsing view, the counters and the open preview
+        # all have to catch up, which is exactly what refresh_all plus browse do after a heavy op.
+        self.refresh_all()
+
+    def _finish_reject_proposals(self, _purpose: str, _rid: int, data: object) -> None:
+        payload = data if isinstance(data, dict) else {}
+        self._render_proposals(payload)
+        self.statusBar().showMessage(f"已拒绝 {payload.get('rejected', 0)} 条提案，内容保持不变。", 8000)
+
+    def _finish_chunk_lock(self, _purpose: str, _rid: int, data: object) -> None:
+        payload = data if isinstance(data, dict) else {}
+        if payload.get("ok") is False:
+            self.statusBar().showMessage(str(payload.get("reason") or "操作失败"), 8000)
+            return
+        self.statusBar().showMessage("已更新检阅锁定状态。", 5000)
+        document = self._current_document or {}
+        document_id = payload.get("document_id") or document.get("id")
+        if document_id:
+            # Redraw the lock label and the button in place: the reading pane is what the user is
+            # looking at, and it must show the new state immediately.
+            self._submit("list_locks", "list_locks", document_id=int(document_id))
+
     def _finish_export_agent_tasks(self, _purpose: str, _rid: int, data: object) -> None:
         self._show_task_report(
             "任务包已导出",
@@ -416,12 +497,15 @@ class KnowledgeBaseWindow(
         self.run_light("agent_queue")
 
     def _finish_collect_agent_results(self, _purpose: str, _rid: int, data: object) -> None:
+        queued = int(data.get("proposals") or 0)
         self._show_task_report(
             "已吸收智能体结果",
             f"合并 {data.get('documents')} 篇 / {data.get('facets')} 条抽取，归档 {data.get('tasks')} 个任务。\n"
+            + (f"新增待审阅提案 {queued} 条（在「变更提案」里审阅，不会直接改写正文）\n" if queued else "")
             + (f"跳过：{'；'.join(data.get('skipped') or [])}" if data.get("skipped") else ""),
         )
         self.run_light("agent_queue")
+        self.run_light("proposal_counts")
         self._submit("list_facets", "list_facets")
 
     def _finish_agent_queue(self, _purpose: str, _rid: int, data: object) -> None:
