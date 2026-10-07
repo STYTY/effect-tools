@@ -27,7 +27,18 @@ METHOD_NOTES = {
         "没有生成归档建议：只有 1 个分类有种子，至少要 2 个分类才能比较归属。\n"
         "给另一个分类也点右键 →「添加种子文本…」，再点一次「智能梳理」。"
     ),
+    #: Not a failure: every document was scored but none beat the runner-up by enough. Recorded
+    #: as its own method so the report can say so instead of leaving a bare zero.
+    "no-confidence": (
+        "置信度不足，未给出建议。\n"
+        "每篇文档的最高分与第二名太接近（小于最小分差），此时猜一个分类只会是错的那个，"
+        "所以宁可不说。\n"
+        "可以给分类补充更具体、彼此区分度更高的种子文本，或换用与语料同语言的模型后重试。"
+    ),
 }
+
+#: Wording required when the classifier abstains, so the UI and the tests agree on it.
+ABSTAIN_MESSAGE = "置信度不足，未给出建议"
 
 
 class AnalysisMixin:
@@ -49,16 +60,32 @@ class AnalysisMixin:
             f"抽取 {data.get('facets')} 条（关键词 {data.get('keywords')}）",
             f"归档建议 {suggestions} 条（方法 {method}）",
         ]
+        # The classifier's own confidence, so a small number of suggestions is legible: how many
+        # documents it judged, how many it refused, and at what gap it refuses.
+        abstained = int(data.get("filing_abstained") or 0)
+        scored = int(data.get("filing_scored") or 0)
+        if scored:
+            detail = f"  归档判定 {scored} 篇"
+            if abstained:
+                detail += f"，其中 {abstained} 篇{ABSTAIN_MESSAGE}"
+            margin = data.get("min_margin")
+            if margin is not None:
+                detail += f"（最小分差 {float(margin):.4f}）"
+            lines.append(detail)
         if not suggestions:
-            note = METHOD_NOTES.get(method)
-            if note is None:
-                note = (
-                    "没有生成归档建议：请确认至少两个分类都写过种子文本，或模型已加载，"
-                    "再点一次「智能梳理」。"
-                )
-                if data.get("seeded"):
-                    note += f"（本次参与比较的分类：{data.get('seeded')} 个）"
-            lines.append(note)
+            if abstained:
+                # An honest refusal is not the same as "nothing ran"; say which one happened.
+                lines.append(METHOD_NOTES["no-confidence"])
+            else:
+                note = METHOD_NOTES.get(method)
+                if note is None:
+                    note = (
+                        "没有生成归档建议：请确认至少两个分类都写过种子文本，或模型已加载，"
+                        "再点一次「智能梳理」。"
+                    )
+                    if data.get("seeded"):
+                        note += f"（本次参与比较的分类：{data.get('seeded')} 个）"
+                lines.append(note)
         if data.get("agent"):
             lines.append(str(data["agent"]))
         lines.append(f"耗时 {data.get('seconds')}s")

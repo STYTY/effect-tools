@@ -34,6 +34,12 @@ from knowledge_base.service import BackendService  # noqa: E402
 #: kind of work as ``apply_suggestions`` - it must run on the worker's heavy thread, where the
 #: progress bar and the cancel button already exist, and never on the main loop that answers
 #: light requests.
+#:
+#: ``watch_scan`` is the other newcomer, and it is heavy for the same reason ``import`` is: one run
+#: walks every registered source folder and can import files, so it is unbounded work - even though
+#: the *common* pass finds nothing and costs 0.02-0.05 s over 60 documents. Its ``watch_status`` and
+#: ``set_watch`` siblings only touch two ``meta`` rows, so they stay light and remain answerable
+#: while a scan is in flight.
 EXPECTED_HEAVY = {
     "load_model",
     "import",
@@ -45,6 +51,7 @@ EXPECTED_HEAVY = {
     "vacuum",
     "reindex_vectors",
     "export_model_pack",
+    "watch_scan",
 }
 
 

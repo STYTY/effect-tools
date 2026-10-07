@@ -1,16 +1,23 @@
-"""Settings: the model, the backend process, the agent command and maintenance.
+"""Settings: the model, the backend process, the agent command, the periodic scan and maintenance.
 
-The dialog owns no state: every control calls a method on the window, which submits an operation and
-lets the reply travel back through the normal signal path. That is what keeps the dialog honest -
-what it shows is what the backend reported.
+The dialog owns no state of its own: every control calls a method on the window, which submits an
+operation and lets the reply travel back through the normal signal path. That is what keeps the
+dialog honest - what it shows is what the backend reported.
+
+The single cache is the 定时扫描 report, kept so the panel can be redrawn as its "N 秒前" line ages
+while the dialog sits open. It is still only ever a copy of a ``watch_status`` reply, never a second
+source of truth for whether the scanner is on: the switch and the interval both round-trip through
+``set_watch``.
 """
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -21,19 +28,35 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from knowledge_base.client import BackendClient
 from knowledge_base.embed import MODEL_CATALOG
+from knowledge_base.watch import (
+    DEFAULT_INTERVAL_SECONDS,
+    MIN_INTERVAL_SECONDS,
+    SETTLE_SECONDS,
+    STATUS_KEYS as WATCH_STATUS_KEYS,
+    clamp_interval,
+    parse_timestamp,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - the cycle exists for the annotation only
     from knowledge_base.ui.window import KnowledgeBaseWindow
 
+#: The slowest the spin box can be set to. An hour is the point past which "定时" no longer describes
+#: what the user gets; the scanner itself has no upper bound.
+WATCH_INTERVAL_MAX_SECONDS = 3600
+
+#: The switch. Worded as what it does, not as what it is, because it runs without asking.
+WATCH_LABEL = "定时扫描（自动吸收与增量同步）"
+
 
 class SettingsDialog(QDialog):
-    """Model, backend and maintenance settings. All actions go through the backend."""
+    """Model, backend, agent and 定时扫描 settings. All actions go through the backend."""
 
     def __init__(self, window: "KnowledgeBaseWindow") -> None:
         super().__init__(window)
@@ -98,7 +121,10 @@ class SettingsDialog(QDialog):
         # database path it replaces. Same slot, so nothing about switching changed.
         change_db = QPushButton("更换数据库…")
         change_db.setToolTip("选择或新建一个 SQLite 数据库文件，后端会重启并连到它。")
-        change_db.clicked.connect(self._change_database)
+        # ``_change_database`` belongs to the window (it swaps the client), not to this dialog. It
+        # was wired as ``self._change_database``, which the dialog does not have - so *constructing*
+        # SettingsDialog raised AttributeError and the settings could not be opened at all.
+        change_db.clicked.connect(self.window._change_database)
         db_actions = QHBoxLayout()
         db_actions.setContentsMargins(0, 0, 0, 0)
         db_actions.addWidget(restart)
@@ -145,6 +171,58 @@ class SettingsDialog(QDialog):
         agent_form.addRow("任务队列", self.queue_value)
         agent_form.addRow("", queue_row)
         layout.addWidget(agent_box)
+
+        # ---- periodic scan (定时扫描) -----------------------------------
+        # Nothing here starts a timer: the scanner runs in the worker and the window owns the timer
+        # that asks for a pass. This panel only owns the switch, the interval and the report, all
+        # three of which come from the backend's ``watch_status``/``set_watch`` reply.
+        watch_box = QFrame()
+        watch_box.setObjectName("panel")
+        watch_form = QFormLayout(watch_box)
+        watch_form.setContentsMargins(16, 14, 16, 14)
+
+        self.watch_check = QCheckBox(WATCH_LABEL)
+        self.watch_check.setToolTip(
+            "开启后每隔一段时间自动做两件事，不用再点任何按钮：\n"
+            "1. 吸收智能体写回的结果（与「吸收智能体结果」是同一条路径）；\n"
+            "2. 重新扫描已导入的源目录，只同步变化的文件。\n"
+            "扫描不会直接改写正文：智能体提议的补充内容仍会变成「变更提案」，由你逐条审阅。"
+        )
+        self.watch_interval = QSpinBox()
+        self.watch_interval.setRange(MIN_INTERVAL_SECONDS, WATCH_INTERVAL_MAX_SECONDS)
+        self.watch_interval.setSuffix(" 秒")
+        self.watch_interval.setToolTip(
+            "两次自动扫描之间的间隔。\n"
+            "实测：整库没有变化时扫一遍约 0.02–0.05 秒（60 篇文档），所以"
+            f" {DEFAULT_INTERVAL_SECONDS} 秒一次几乎不占资源；\n"
+            "增量同步按「大小 + 修改时间」短路，没变化的文件连数据库都不会写。\n"
+            f"最小 {MIN_INTERVAL_SECONDS} 秒；刚保存不到 {SETTLE_SECONDS:g} 秒的文件这一轮先跳过，"
+            "等它写完，下一轮再导入。"
+        )
+        self.watch_value = QLabel("查询中…")
+        self.watch_value.setWordWrap(True)
+        scan_now = QPushButton("立即扫描")
+        scan_now.setToolTip("马上跑一遍，不必等下一次定时扫描。")
+        scan_now.clicked.connect(lambda: self.window.run_heavy("watch_scan"))
+        watch_row = QWidget()
+        watch_row.setLayout(QHBoxLayout())
+        watch_row.layout().setContentsMargins(0, 0, 0, 0)
+        watch_row.layout().addWidget(scan_now)
+        watch_row.layout().addStretch()
+
+        watch_form.addRow(self.watch_check)
+        watch_form.addRow("扫描间隔", self.watch_interval)
+        watch_form.addRow("上次扫描", self.watch_value)
+        watch_form.addRow("", watch_row)
+        layout.addWidget(watch_box)
+
+        #: Last ``watch_status`` reply. The panel follows every scanner reply the window receives -
+        #: its own requests and the timer's passes alike - because the reply carries the numbers this
+        #: panel shows and nothing else does.
+        self._watch: dict = {}
+        self._watch_client: BackendClient | None = None
+        self.watch_check.toggled.connect(self._on_watch_toggled)
+        self.watch_interval.valueChanged.connect(self._on_watch_interval_changed)
 
         # ---- maintenance ------------------------------------------------
         maintenance = QFrame()
@@ -203,6 +281,120 @@ class SettingsDialog(QDialog):
         index = self.model_combo.findData(status.get("model_id"))
         if index >= 0:
             self.model_combo.setCurrentIndex(index)
+        # The scanner's line ages ("3 秒前"), and the window already calls this after every finished
+        # request - so redrawing here keeps it honest without this dialog owning a timer.
+        self._render_watch()
+
+    # ------------------------------------------------------------- 定时扫描
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        """Ask for the scanner's state every time the dialog appears.
+
+        Opening the dialog is the moment the user wants to see the switch's real position, and it is
+        a light request that costs two ``meta`` reads. It also re-arms the window's timer from the
+        current setting, which is what recovers a timer that was left stopped by a failed start-up.
+        """
+        super().showEvent(event)
+        self._request_watch()
+
+    def _request_watch(self, op: str = "watch_status", **args) -> None:
+        """Submit a scanner request. The reply is rendered by :meth:`_on_client_finished`.
+
+        ``set_watch`` is submitted under the ``watch_status`` purpose on purpose: the reply is the
+        same status dict, and that purpose is the handler that starts, stops and re-arms the window's
+        timer (``KnowledgeBaseWindow._on_watch_status``). Submitting it under its own name would
+        persist the setting but leave the timer stopped until the next tick - and there is no next
+        tick to switch the feature back on.
+        """
+        self._follow_watch_replies()
+        self.window._submit("watch_status", op, **args)
+
+    def _follow_watch_replies(self) -> None:
+        """Listen to the current client for scanner replies, once per client.
+
+        Switching database builds a fresh client (``SettingsMixin._change_database``), so the
+        connection is re-made instead of assumed.
+        """
+        client = self.window.client
+        if client is self._watch_client:
+            return
+        client.finished.connect(self._on_client_finished)
+        self._watch_client = client
+
+    def _on_client_finished(self, _rid: int, data: object) -> None:
+        """Render any scanner reply, including the passes the window's own timer asks for.
+
+        The reply's shape is the identification: a status dict carries every name in
+        :data:`knowledge_base.watch.STATUS_KEYS`, and no other operation answers with that set. Using
+        the shape rather than the request id is what lets this panel follow a background scan it did
+        not itself submit - and it costs no extra query, because the window already receives that
+        reply and only routes it to its own timer and status bar.
+        """
+        if isinstance(data, dict) and all(key in data for key in WATCH_STATUS_KEYS):
+            self.set_watch_status(dict(data))
+
+    def set_watch_status(self, status: dict) -> None:
+        """Render a ``watch_status`` reply.
+
+        Public because it is the one hook the window needs if it wants to push the scanner's report
+        straight into an open dialog instead of letting it arrive over the client signal.
+        """
+        self._watch = dict(status or {})
+        self._render_watch()
+
+    def _on_watch_toggled(self, checked: bool) -> None:
+        """Persist the switch. The spin box keeps its value, so turning it back on is not a reset."""
+        self._request_watch("set_watch", enabled=bool(checked), interval=self.watch_interval.value())
+
+    def _on_watch_interval_changed(self, seconds: int) -> None:
+        self._request_watch("set_watch", interval=int(seconds))
+
+    def _render_watch(self) -> None:
+        """Draw the switch, the interval and the report from the last reply (or say we have none)."""
+        status = self._watch
+        if not status:
+            self.watch_value.setText("查询中…")
+            return
+        enabled = bool(status.get("enabled", False))
+        interval = clamp_interval(status.get("interval"))
+
+        # Set the controls from the backend's answer without re-submitting what it just told us.
+        blocked = self.watch_check.blockSignals(True)
+        self.watch_check.setChecked(enabled)
+        self.watch_check.blockSignals(blocked)
+        blocked = self.watch_interval.blockSignals(True)
+        self.watch_interval.setValue(interval)
+        self.watch_interval.blockSignals(blocked)
+
+        if not enabled:
+            self.watch_value.setText("已关闭：不会自动吸收或同步")
+            return
+        text = self._watch_summary(status)
+        error = str(status.get("last_error") or "")
+        self.watch_value.setText(f"{text}\n上次出错：{error}" if error else text)
+
+    @staticmethod
+    def _watch_summary(status: dict) -> str:
+        """「上次扫描 3 秒前 · 吸收 2 篇 · 更新 1 篇」, from the scanner's own counters."""
+        last = parse_timestamp(status.get("last_scan_at"))
+        if last is None:
+            return "尚未扫描（开启后会自动开始）"
+        parts = [f"上次扫描 {max(0, int(time.time() - last))} 秒前"]
+        absorbed = int(status.get("absorbed_documents") or 0)
+        added = int(status.get("added") or 0)
+        updated = int(status.get("updated") or 0)
+        if absorbed:
+            parts.append(f"吸收 {absorbed} 篇")
+        if added:
+            parts.append(f"新增 {added} 篇")
+        if updated:
+            parts.append(f"更新 {updated} 篇")
+        if len(parts) == 1:
+            parts.append("没有变化")
+        skipped = int(status.get("skipped_recent") or 0)
+        if skipped:
+            parts.append(f"跳过刚保存的 {skipped} 个文件")
+        return " · ".join(parts)
 
     def _load_model(self) -> None:
         model_id = self.model_combo.currentData()

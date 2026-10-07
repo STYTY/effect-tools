@@ -39,9 +39,11 @@ from knowledge_base.ops import (
     MaintenanceOps,
     ModelOps,
     ReviewOps,
+    WatchOps,
 )
 from knowledge_base.ops.registry import HEAVY_OPS, LIGHT_OPS, OPS, Progress
 from knowledge_base.store import Database, default_db_path
+from knowledge_base.watch import Watcher
 
 #: Re-exported for the worker, which asks this module what counts as heavy work.
 __all__ = ["BackendService", "HEAVY_OPS", "LIGHT_OPS", "OPS", "Progress", "debug_log", "error_payload"]
@@ -52,7 +54,7 @@ def _noop(done: int, total: int, text: str) -> None:  # pragma: no cover - trivi
 
 
 class BackendService(
-    LibraryOps, BrowseOps, AnalysisOps, AgentOps, ModelOps, MaintenanceOps, ReviewOps
+    LibraryOps, BrowseOps, AnalysisOps, AgentOps, ModelOps, MaintenanceOps, ReviewOps, WatchOps
 ):
     """Owns the database connection, the embedding model and the import pipeline."""
 
@@ -83,6 +85,10 @@ class BackendService(
         self.model_cache = Path(model_cache or stored_cache) if (model_cache or stored_cache) else None
         self.endpoint = endpoint or self.db.get_meta("hf_endpoint")
         self.embedder = self._make_embedder()
+        # The periodic scanner (定时扫描) is service state, like the database and the embedder: it is
+        # constructed here, holds no connection of its own, and reads its enable flag and interval
+        # from the ``meta`` table on every call so the settings dialog remains the only writer.
+        self.watcher = Watcher(self)
 
     def _read_stored_model(self) -> str | None:
         """Peek at the persisted model id without opening a second pooled connection."""

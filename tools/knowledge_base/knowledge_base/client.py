@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import itertools
 import multiprocessing as mp
+import os
 import queue as queue_module
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from PySide6.QtCore import QObject, Signal
 
@@ -43,17 +44,30 @@ class BackendClient(QObject):
         self._response_queue: Any = None
         self._reader: threading.Thread | None = None
         self._stop = threading.Event()
+        #: The last ``ready`` payload the worker sent, or ``None``. Remembered - not just emitted -
+        #: because the signal is only useful to whoever was already connected: the worker's ready
+        #: message can arrive before the window has wired its signals, and a caller that connects
+        #: late would otherwise wait forever for a message that has already been and gone.
+        self.ready_payload: dict | None = None
         self.start()
 
     # ---------------------------------------------------------------- lifecycle
 
     def start(self) -> None:
         self._stop.clear()
+        self.ready_payload = None
         self._request_queue = self._context.Queue()
         self._response_queue = self._context.Queue()
+        # The worker's parent watchdog waits on this pid, so it must be the pid of *this* process:
+        # ``os.getppid()`` inside the spawn helper would name whatever launched the interpreter -
+        # for a packaged build that is PyInstaller's bootloader, which can outlive the window - or,
+        # after the parent is already gone, a recycled pid. An explicit value is the only shape
+        # that survives all three cases (worker.py still falls back when the option is absent).
+        options = dict(self._options)
+        options["parent_pid"] = os.getpid()
         self._process = self._context.Process(
             target=_worker_entry,
-            args=(self._request_queue, self._response_queue, self._options),
+            args=(self._request_queue, self._response_queue, options),
             daemon=True,
             name="knowledge-base-worker",
         )
@@ -67,6 +81,14 @@ class BackendClient(QObject):
         self.start()
 
     def shutdown(self, timeout: float = 5.0) -> None:
+        """Stop the worker and let go of it. Safe to call more than once.
+
+        Idempotence is load-bearing, not tidiness: the window's ``closeEvent`` shuts the client
+        down on a normal close, and :func:`knowledge_base.main._terminate` calls this again on the
+        way out because that close is exactly what is *not* guaranteed - ``os._exit`` used to jump
+        over this call and leave the worker alive. A second call must therefore find nothing to do
+        instead of raising or waiting on a process that is already gone.
+        """
         self._stop.set()
         process = self._process
         if process is None:
@@ -78,9 +100,14 @@ class BackendClient(QObject):
         except Exception:  # noqa: BLE001
             pass
         finally:
-            if process.is_alive():
-                process.terminate()
-                process.join(timeout=2.0)
+            try:
+                if process.is_alive():
+                    # The message can be missed (a heavy job is busy, the queue is full, the
+                    # worker is wedged): the kill fallback is what makes this a guarantee.
+                    process.terminate()
+                    process.join(timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
             self._process = None
         if self._reader is not None:
             self._reader.join(timeout=1.0)
@@ -151,7 +178,8 @@ class BackendClient(QObject):
                     self.log.emit(detail.strip().splitlines()[-1])
                 self.failed.emit(rid, str(message.get("error", "未知错误")))
             elif kind == "ready":
-                self.ready.emit(message.get("data") or {})
+                self.ready_payload = message.get("data") or {}
+                self.ready.emit(self.ready_payload)
             elif kind == "fatal":
                 self.crashed.emit(str(message.get("error", "后端启动失败")) + "\n" + str(message.get("traceback", "")))
                 return
@@ -178,10 +206,43 @@ def default_options(db_path: Path, **extra: Any) -> dict:
 
 
 def wait_for_backend(client: BackendClient, timeout: float = 30.0) -> bool:
-    """Block until the worker reports ready. Only for tests and headless runs."""
+    """Block until the worker reports ready. Only for tests and headless runs.
+
+    Three things here are load-bearing, and the first two were measured as bugs:
+
+    * **It must pump the Qt event loop.** The ``ready`` signal is queued from the client's reader
+      thread onto the thread that owns the client (usually the GUI thread). A plain
+      ``while ...: time.sleep(0.05)`` never lets that delivery happen, so the connection never runs
+      and this returned *False for a worker that was demonstrably answering requests* - measured:
+      ``wait_for_backend(client, 30)`` spent the whole 30 s and reported False while
+      ``client.is_alive()`` stayed True. Pumping events is what makes the signal arrive.
+    * **It must accept a ready message that arrived before the connection.** The worker can be
+      ready before the caller asks, and a signal already emitted is not replayed to a late
+      connection; ``BackendClient.ready_payload`` is the memory that closes that window.
+    * It stays Qt-optional (this module is Qt-based, but the helper is also called from scripts):
+      when no ``QCoreApplication`` exists there is nothing to pump, so it falls back to sleeping.
+    """
     deadline = time.monotonic() + timeout
-    state = {"ready": False}
-    client.ready.connect(lambda _payload: state.update(ready=True))
-    while time.monotonic() < deadline and not state["ready"]:
-        time.sleep(0.05)
-    return state["ready"]
+    pump = _event_pump()
+    while True:
+        if client.ready_payload is not None:
+            return True
+        if time.monotonic() >= deadline:
+            return client.ready_payload is not None
+        pump()
+        time.sleep(0.01)
+
+
+def _event_pump() -> Callable[[], None]:
+    """Deliver queued Qt signals, or do nothing when there is no application to pump."""
+    try:
+        from PySide6.QtCore import QCoreApplication
+    except Exception:  # noqa: BLE001 - Qt absent: nothing to pump
+        return lambda: time.sleep(0.04)
+    if QCoreApplication.instance() is None:
+        return lambda: time.sleep(0.04)
+
+    def pump() -> None:
+        QCoreApplication.processEvents()
+
+    return pump

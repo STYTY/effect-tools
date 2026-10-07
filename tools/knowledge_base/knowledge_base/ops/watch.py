@@ -1,0 +1,49 @@
+"""The polling scanner as operations: read it, configure it, run one pass.
+
+Three operations, and the cost class is the interesting part:
+
+* ``watch_status`` and ``set_watch`` are **light**. They read or write two ``meta`` rows and answer
+  from memory, so they belong on the worker's main loop - the settings dialog asks for the status
+  while a long import is running.
+* ``watch_scan`` is **heavy**. One pass walks every registered source folder and may import files,
+  which is precisely the kind of work the worker runs on its own thread with the progress bar and the
+  cancel button available.
+
+The scanner itself lives in :mod:`knowledge_base.watch` and is Qt-free; this module only names it to
+the front end. The reply of all three is the same ``status()`` dict, so a control that flips the
+switch does not need a second request to learn what happened.
+"""
+
+from __future__ import annotations
+
+import threading
+
+from knowledge_base.ops.registry import Progress, op
+
+
+class WatchOps:
+    """Expose the periodic scanner (定时扫描) to the front end."""
+
+    @op("watch_status")
+    def _op_watch_status(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        """The scanner's current state. Cheap: no scan is started, nothing is written."""
+        return self.watcher.status()
+
+    @op("set_watch")
+    def _op_set_watch(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        """``{enabled?, interval?}`` -> the new status.
+
+        The interval is clamped to ``MIN_INTERVAL_SECONDS`` by
+        :meth:`knowledge_base.watch.Watcher.configure`, so a front end cannot ask for a value that
+        would turn the timer into a spin. Only the keys that were sent are changed.
+        """
+        return self.watcher.configure(enabled=args.get("enabled"), interval=args.get("interval"))
+
+    @op("watch_scan", heavy=True)
+    def _op_watch_scan(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        """One pass: absorb what agents wrote, then re-index what changed.
+
+        The pass reports its own errors instead of raising, so a broken queue entry shows up in the
+        reply's ``last_error`` while the rest of the pass still runs.
+        """
+        return self.watcher.scan_once()

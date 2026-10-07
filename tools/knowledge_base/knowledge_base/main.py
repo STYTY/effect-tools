@@ -57,6 +57,10 @@ __all__ = [
     "main",
 ]
 
+#: The live backend client, set by :func:`main` when it builds the window. ``_terminate`` reads it
+#: so the worker is shut down on the way out even when the window was never closed.
+_CLIENT: object | None = None
+
 
 def _parse_launch_args(argv: list[str]) -> tuple[Path | None, str | None, Path | None, Path | None, bool]:
     """Accept ``--db``, ``--model-cache``, ``--selftest``, ``--corpus`` and ``--windowed``."""
@@ -85,21 +89,32 @@ def _parse_launch_args(argv: list[str]) -> tuple[Path | None, str | None, Path |
 
 
 def _terminate(code: int) -> int:
-    """Exit without waiting for onnxruntime's non-daemon threads.
+    """Shut the worker down, then exit without waiting for onnxruntime's non-daemon threads.
+
+    Order matters and used to be wrong. ``os._exit`` skips ``multiprocessing``'s ``atexit``
+    cleanup, and the window is not guaranteed to have been closed first - the verification scripts
+    call ``window.close()`` and then ``os._exit``, and Qt does not always deliver ``closeEvent``.
+    Jumping straight to ``os._exit`` therefore left the worker process behind on Windows, where a
+    dead parent does not take its children with it (a single ``verify-browse-agile.py`` run left
+    four orphaned interpreters). ``BackendClient.shutdown()`` sends the shutdown message, joins and
+    falls back to a kill, so it is the last thing that runs here; ``worker.py``'s parent watchdog
+    is the belt to this braces and covers a hard kill that never reaches this function at all.
 
     ``sys.stdout``/``sys.stderr`` are None in a PyInstaller ``--windowed`` build, and an
     unhandled exception there would make the bootloader show an invisible modal error box
     that keeps the process alive forever, so flushing is guarded.
     """
-    import os
-
-    for stream in (sys.stdout, sys.stderr):
+    # The window registers its client here when main() builds it; ``None`` means this is a
+    # headless run (``--selftest``), which has no client and nothing to shut down.
+    client = _CLIENT
+    if client is not None:
         try:
-            if stream is not None:
-                stream.flush()
-        except Exception:  # noqa: BLE001
+            client.shutdown()
+        except Exception:  # noqa: BLE001 - exiting must never be blocked by a failed shutdown
             pass
-    os._exit(code)
+    from knowledge_base.worker import exit_now
+
+    exit_now(code)
     return code  # unreachable
 
 
@@ -110,6 +125,8 @@ def main() -> int:
     import multiprocessing as mp
 
     mp.freeze_support()
+
+    global _CLIENT
 
     db_path, model_cache, selftest_report, corpus, windowed = _parse_launch_args(sys.argv)
 
@@ -125,6 +142,9 @@ def main() -> int:
     app.setApplicationName("effect-tools-knowledge-base")
     app.setWindowIcon(asset_icon("knowledge-base"))
     window = KnowledgeBaseWindow(db_path=db_path, model_cache=model_cache)
+    # Remembered here, not inside the widget: the window may never receive closeEvent (see
+    # _terminate), and this is the handle that shuts the worker down when that happens.
+    _CLIENT = window.client
     # The opening policy lives here, in the application entry path, and not in the widget:
     # ``KnowledgeBaseWindow`` is constructed and then resized by every verification script under
     # ``_bootstrap``, so a widget that maximised itself on show would silently change what each of

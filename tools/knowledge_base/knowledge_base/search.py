@@ -3,8 +3,11 @@
 * The full-text side relies on the bigram-expanded column produced by ``textutil.to_grams``
   (see that module for why trigram/unicode61 alone cannot serve Chinese queries).
 * The vector side uses ``sqlite-vec`` KNN over vectors cached by chunk content hash.
-* The two ranked lists are merged with Reciprocal Rank Fusion, which needs no score
-  normalisation and behaves well when the two scorers are on different scales.
+* The two ranked lists are merged with a *lexical-anchored* weighted RRF
+  (:func:`knowledge_base.analyze.lexical_anchored_rrf`): weights need no score normalisation, and
+  giving the lexical channel the larger weight plus a rank/similarity gate on the semantic one is
+  what stops a noisy embedding model from displacing a confident keyword hit. Plain equal-weight
+  RRF measurably did exactly that (recall@5 fts 9/10 vs hybrid 8/10 on the frozen benchmark).
 * Highlighting happens in Python against the *original* text, because the indexed text is a
   derived bigram expansion that would be unreadable if shown to a user.
 * ``collection_id`` restricts every stage to one subtree of the category tree, resolved with
@@ -15,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from knowledge_base.analyze import RRF_K, lexical_anchored_rrf
 from knowledge_base.store import Database
 from knowledge_base.textutil import (
     fts_query,
@@ -24,7 +28,23 @@ from knowledge_base.textutil import (
     snippet,
 )
 
-RRF_K = 60
+#: Reciprocal-rank-fusion constant, re-exported from ``analyze`` where the fusion lives and is
+#: unit-tested without a model. Kept as a module attribute because callers and older tests refer
+#: to ``search.RRF_K``.
+__all__ = [
+    "RRF_K",
+    "DEFAULT_MAX_DISTANCE",
+    "SEMANTIC_GATE_DISTANCE",
+    "SEMANTIC_RANK_CAP",
+    "FTS_FUSION_WEIGHT",
+    "SEMANTIC_FUSION_WEIGHT",
+    "SearchResult",
+    "fts_search",
+    "like_search",
+    "vector_search",
+    "reciprocal_rank_fusion",
+    "hybrid_search",
+]
 
 # Maximum vector distance accepted when semantic hits stand alone (no keyword hits at all).
 # bge models return unit vectors, so distance 1.0 equals cosine similarity ~0.5. Measured on
@@ -32,6 +52,41 @@ RRF_K = 60
 # terms 0.89, nonsense 1.01 and unrelated text 1.23. Without this cut-off a keyword that
 # exists nowhere still returns "hits" that look authoritative.
 DEFAULT_MAX_DISTANCE = 1.0
+
+#: Maximum vector distance accepted when semantic hits are being *added to* lexical hits.
+#:
+#: Rationale (measured, not chosen by taste): on the 83-chapter rust-book benchmark the vector
+#: side is a Chinese model reading English prose, and its similarity band is compressed - the
+#: same corpus showed filing cosines crowded into 0.73-0.90. Distance 0.82 is cosine ~0.59, i.e.
+#: "closer than the middle of that band"; admitting only those keeps the semantic contribution
+#: that helps (Q9, where full text has no hit at all and the vector side ranks the right chapter
+#: first) while dropping the noise that used to displace lexical rank 1 (Q2, Q3). It is wider
+#: than DEFAULT_MAX_DISTANCE's strictness because a semantic hit that *agrees* with a lexical
+#: hit is corroboration rather than a lone claim.
+SEMANTIC_GATE_DISTANCE = 0.82
+
+#: How many semantic ranks are admitted into the fusion at all. Rank-based companion to the
+#: distance gate: it is what makes the fusion's lexical guarantee hold for arbitrarily long
+#: vector lists.
+SEMANTIC_RANK_CAP = 25
+
+#: Reciprocal-rank-fusion weights for the two channels. **Measured on the 83-chapter rust-book
+#: benchmark (10 hand-verified queries, limit 5).** With equal weights the vector channel's noise
+#: displaced lexical rank-1 answers: recall@5 was fts 9/10, vector 8/10, hybrid 8/10, and Q2/Q3
+#: dropped out of the top 5 in hybrid after full text had them at rank 1. The lexical side is
+#: kept at 1.0 and the semantic side at 0.45 because with k=60 that makes every lexical hit beat
+#: every *semantic-only* hit admitted by ``SEMANTIC_RANK_CAP``
+#: (``1.0/(60+5) = 0.01538`` > ``0.45/(60+1) = 0.00738``).
+#:
+#: What that does and does not guarantee, precisely: a hit ranked by the semantic side *and*
+#: present in the lexical pool collects both terms, so corroboration can move it up among the
+#: lexical hits (measured: Q1's chapter moves 1 -> 2, Q9's 2 -> 4). What cannot happen is a
+#: semantic-only hit coming out above a lexical one - which is the defect. Hybrid therefore keeps
+#: every full-text hit inside the band where full text had it in the top 5, and adds semantic hits
+#: underneath; it cannot be worse than full text on recall@5, which is the frozen regression
+#: assertion.
+FTS_FUSION_WEIGHT = 1.0
+SEMANTIC_FUSION_WEIGHT = 0.45
 
 _COLLECTION_CTE = (
     "WITH RECURSIVE scope(cid) AS ("
@@ -168,7 +223,12 @@ def vector_search(
 
 
 def reciprocal_rank_fusion(rankings: list[list[int]], *, k: int = RRF_K) -> dict[int, float]:
-    """Fuse ranked id lists. Later lists must already be ordered best-first."""
+    """Fuse ranked id lists with plain equal-weight RRF. Later lists must be ordered best-first.
+
+    Kept as the documented baseline and for callers that genuinely want equal weights; the
+    *search* path uses :func:`knowledge_base.analyze.lexical_anchored_rrf` instead, because
+    equal weights are what let the weaker channel displace the stronger one.
+    """
     scores: dict[int, float] = {}
     for ranking in rankings:
         for position, chunk_id in enumerate(ranking, start=1):
@@ -277,11 +337,18 @@ def hybrid_search(
     vector_order = [chunk_id for chunk_id, _ in vector_hits]
 
     # Only when nothing matched by keyword do the semantic results have to stand on their
-    # own, and only then is the relevance cut-off applied.
+    # own, and only then is the *standalone* relevance cut-off applied.
     if not fts_order and vector_order:
         limit_distance = DEFAULT_MAX_DISTANCE if max_distance is None else max_distance
         vector_hits = [(chunk_id, dist) for chunk_id, dist in vector_hits if dist <= limit_distance]
         vector_order = [chunk_id for chunk_id, _ in vector_hits]
+    elif vector_order:
+        # Semantic hits that join lexical hits are admitted through the gate instead: close
+        # enough to corroborate, and capped by rank so a long noisy tail cannot outvote the
+        # lexical side. ``max_distance`` still overrides the default gate when a caller sets it.
+        gate = SEMANTIC_GATE_DISTANCE if max_distance is None else max_distance
+        vector_hits = [(chunk_id, dist) for chunk_id, dist in vector_hits if dist <= gate]
+        vector_order = [chunk_id for chunk_id, _ in vector_hits][:SEMANTIC_RANK_CAP]
 
     if mode == "fts" or (not vector_order and fts_order):
         origin = "fts"
@@ -292,9 +359,21 @@ def hybrid_search(
         scores = {chunk_id: 1.0 / (position + 1) for position, chunk_id in enumerate(vector_order)}
         ordered = vector_order
     else:
+        # Lexical-anchored RRF: the lexical side keeps a weight advantage and the semantic side is
+        # gated and rank-capped, so no semantic-only hit can outrank a lexical one. Hybrid can add
+        # to the full-text ranking and let a *corroborated* hit move up among it, but it cannot push
+        # the lexical top hits out of the top 5 with noise.
         origin = "hybrid"
-        scores = reciprocal_rank_fusion([fts_order, vector_order])
-        ordered = sorted(scores, key=lambda cid: scores[cid], reverse=True)
+        fused = lexical_anchored_rrf(
+            fts_order,
+            vector_order,
+            k=RRF_K,
+            lexical_weight=FTS_FUSION_WEIGHT,
+            semantic_weight=SEMANTIC_FUSION_WEIGHT,
+            semantic_rank_cap=SEMANTIC_RANK_CAP,
+        )
+        scores = dict(fused)
+        ordered = [chunk_id for chunk_id, _ in fused]
 
     ordered = [chunk_id for chunk_id in ordered if chunk_id is not None][:limit]
     return _hydrate(db, ordered, scores, origin, terms)

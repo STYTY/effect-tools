@@ -13,6 +13,7 @@ from pathlib import Path
 
 from knowledge_base.diagnostics import debug_log
 from knowledge_base.ops.registry import Progress, op
+from knowledge_base.store import DocumentRow
 
 
 class AnalysisOps:
@@ -119,10 +120,12 @@ class AnalysisOps:
     def _op_analyze(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
         """Extract facets from new/changed chunks, then suggest where documents belong.
 
-        Incremental by construction: chunks that already carry facets are skipped, so running this
-        after every import only touches what changed. Extraction is rule-based (exact and free);
-        when an agent command is configured the documents are also sent there for
-        summary/tags/entities and the results are merged.
+        Incremental by construction: a chunk is skipped when ``chunk_analysis`` says the current
+        engine already looked at it, so running this after every import only touches what changed.
+        The state row is written even when extraction finds nothing - that is what makes "the
+        second run processes 0 chunks" true rather than approximately true. Extraction is
+        rule-based (exact and free); when an agent command is configured the documents are also
+        sent there for summary/tags/entities and the results are merged.
         """
         from knowledge_base import agent, analyze
 
@@ -154,6 +157,10 @@ class AnalysisOps:
                 phrases = analyze.keyphrases(body, limit=8)
                 rows.extend(("keyword", phrase, 1.0, "rule", -1, -1) for phrase in phrases)
                 self.db.replace_facets(chunk.id, document.id, rows)
+                # Record the state *after* the facets, and unconditionally: a chunk that yields
+                # no facets is analysed, not un-analysed (the evaluation found exactly one such
+                # chunk being re-processed on every pass).
+                self.db.record_analysis(chunk.id, facet_count=len(rows))
                 facet_rows += len(rows)
                 keywords += len(phrases)
                 chunks_done += 1
@@ -183,6 +190,11 @@ class AnalysisOps:
             "suggestions": filing["count"],
             "method": filing["method"],
             "seeded_collections": filing["seeded"],
+            "filing_scored": filing.get("scored", 0),
+            "filing_decided": filing.get("decided", 0),
+            "filing_abstained": filing.get("abstained", 0),
+            "abstain_rate": filing.get("abstain_rate", 0.0),
+            "min_margin": filing.get("min_margin"),
             "agent": agent_note,
             "seconds": round(time.monotonic() - started, 2),
         }
@@ -226,7 +238,15 @@ class AnalysisOps:
         return written
 
     def _suggest_filings(self, documents, progress: Progress, cancel: threading.Event) -> dict:
-        """Score documents against collections that have seeds (nearest prototype + head)."""
+        """Score documents against collections that have seeds (nearest prototype + head).
+
+        The classifier is allowed to abstain: when the top-1 and the runner-up are closer than
+        ``analyze.MIN_FILING_MARGIN`` no suggestion is recorded for that document, because the
+        evaluation measured exactly that situation (median top1-vs-runner-up gap 0.0152, 49/83
+        documents below 0.02, and a manually checked top-1 that was mostly wrong). The counts and
+        the threshold travel back to the caller so the UI can say "置信度不足，未给出建议" and
+        nobody has to guess why a document got nothing.
+        """
         from knowledge_base import analyze
 
         seeds = self.db.all_seeds()
@@ -253,7 +273,11 @@ class AnalysisOps:
             return {"count": 0, "method": "needs-2-collections", "seeded": len(collection_vectors)}
 
         head = analyze.SoftmaxHead.from_json(self.db.load_head("filing") or "")
-        rows: list[tuple[int, int, float]] = []
+
+        # Pass 1: embed every document once. The classifier needs the corpus-wide distribution of
+        # each category's similarity before it can score anything, and that distribution is only
+        # knowable after this pass (see analyze.calibrate_categories for why it matters).
+        vectors_by_document: list[tuple[DocumentRow, list[float]]] = []
         for index, document in enumerate(documents, start=1):
             if cancel.is_set():
                 break
@@ -264,30 +288,67 @@ class AnalysisOps:
             with self._embed_lock:
                 vectors = [
                     list(map(float, vector))
-                    for vector in self.embedder.embed_documents([chunk.body or "" for chunk in chunks[:12]])
+                    for vector in self.embedder.embed_documents(
+                        [chunk.body or "" for chunk in chunks[:12]]
+                    )
                 ]
             vector = analyze.document_vector(vectors)
             if not vector:
                 continue
-            prototype = analyze.classify_by_prototype(vector, collection_vectors, top=3)
-            # The agent's own judgement, when present, is a strong signal: weight it above the
-            # trained head, which only ever sees embeddings.
-            agent_labels = self.db.agent_labels_for_document(document.id)
-            if agent_labels:
-                fused = analyze.fuse_scores(prototype, agent_labels, head_weight=0.6)
-            elif head.weights:
-                fused = analyze.fuse_scores(prototype, head.predict(vector))
+            vectors_by_document.append((document, vector))
+
+        best_by_category: dict[str, list[float]] = {name: [] for name in collection_vectors}
+        for _document, vector in vectors_by_document:
+            for name, seeds in collection_vectors.items():
+                scores = analyze.category_scores(vector, seeds)
+                if scores is not None:
+                    best_by_category[name].append(scores[1])
+        calibration = analyze.calibrate_categories(best_by_category)
+
+        # Pass 2: score, decide, abstain when the margin is too small to be worth a guess.
+        rows: list[tuple[int, int, float]] = []
+        scored = decided = abstained = 0
+        for document, vector in vectors_by_document:
+            decision = analyze.classify_with_margin(
+                vector, collection_vectors, top=3, calibration=calibration
+            )
+            if not decision.ranked:
+                continue
+            scored += 1
+            if decision.abstained:
+                abstained += 1
+                continue
+            decided += 1
+            if head.weights:
+                fused = analyze.fuse_scores(decision.ranked, head.predict(vector))
             else:
-                fused = list(prototype)
+                agent_labels = self.db.agent_labels_for_document(document.id)
+                fused = (
+                    analyze.fuse_scores(decision.ranked, agent_labels, head_weight=0.6)
+                    if agent_labels
+                    else decision.ranked
+                )
             for label, score in fused:
                 identity = by_name.get(label)
                 if identity is not None and score > 0:
                     rows.append((document.id, identity, score))
 
         self.db.clear_suggestions()
-        method = "prototype+head" if head.weights else "prototype"
+        if rows:
+            method = "prototype+head" if head.weights else "prototype"
+        elif abstained:
+            # Nothing was confident enough: the honest report is an explicit abstention, not a
+            # bare zero that reads like "the feature did not run".
+            method = "no-confidence"
+        else:
+            method = "prototype+head" if head.weights else "prototype"
         return {
             "count": self.db.record_suggestions(rows, method=method),
             "method": method,
             "seeded": len(collection_vectors),
+            "scored": scored,
+            "decided": decided,
+            "abstained": abstained,
+            "abstain_rate": round(abstained / scored, 4) if scored else 0.0,
+            "min_margin": analyze.MIN_FILING_MARGIN,
         }

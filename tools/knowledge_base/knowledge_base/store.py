@@ -26,7 +26,14 @@ from typing import Iterable, Sequence
 
 from knowledge_base.textutil import to_grams
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+
+#: Which extractor produced the facet rows. Stored per chunk in ``chunk_analysis`` so a future
+#: change to the rules can invalidate old analysis *deliberately*: bump this string and every
+#: chunk is re-analysed once, then marked again. It is versioned separately from the schema
+#: because they answer different questions ("is the storage layout current?" vs "was this text
+#: extracted by the current rules?").
+ENGINE_VERSION = "2024.11-extract-1"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(
@@ -191,6 +198,20 @@ CREATE TABLE IF NOT EXISTS change_proposals(
   UNIQUE(chunk_id, proposed_sha256)
 );
 CREATE INDEX IF NOT EXISTS idx_proposals_status ON change_proposals(status, created_at);
+
+-- v5: analysis *state*, not an inference. Before this table "already analysed" meant "has at
+-- least one row in chunk_facets", so a chunk whose extraction legitimately produced nothing (a
+-- Cargo directory-tree fence) was re-extracted on every run - the evaluation caught exactly one
+-- such chunk being reprocessed on a pass that should have touched zero. One row per chunk is
+-- written even when the extractor finds nothing, and engine_version records which extractor
+-- wrote it so a rule change can invalidate stale analysis on purpose.
+CREATE TABLE IF NOT EXISTS chunk_analysis(
+  chunk_id INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+  analyzed_at TEXT NOT NULL,
+  facet_count INTEGER NOT NULL DEFAULT 0,
+  engine_version TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_chunk_analysis_engine ON chunk_analysis(engine_version);
 """
 
 
@@ -324,6 +345,8 @@ class Database:
                 # that older databases lack; nothing has to be copied, so the step is a no-op
                 # apart from making sure the analysis markers exist.
                 self._migrate_analysis_v3_locked()
+            if stored < 5:
+                self._migrate_analysis_state_v5_locked()
             self._conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -359,6 +382,36 @@ class Database:
                 """,
                 (collection_id, utc_now(), source["id"]),
             )
+
+    def _migrate_analysis_state_v5_locked(self) -> None:
+        """v4 -> v5: give ``chunk_analysis`` a row for every chunk an older version analysed.
+
+        Backfill rule: a chunk counts as already analysed when it *has facet rows*, which is
+        exactly the (wrong) inference the runtime used before. It is the best information a v4
+        database holds, and it preserves the property that matters - upgrading does not throw
+        away the work an existing database has already done, so the first analysis after the
+        upgrade processes only the chunks that genuinely have no facets yet (the handful this
+        table exists to fix) instead of all of them.
+
+        ``facet_count`` is filled from the rows so diagnostics stay honest; ``engine_version`` is
+        stamped with the version that produced them, so a later rule change re-analyses
+        deliberately rather than by accident. Idempotent: ``INSERT OR IGNORE`` keyed by chunk id.
+        """
+        existing = self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='chunk_analysis'"
+        ).fetchone()
+        if existing is None:
+            return
+        self._conn.execute(
+            """
+            INSERT OR IGNORE INTO chunk_analysis(chunk_id, analyzed_at, facet_count, engine_version)
+            SELECT f.chunk_id, MAX(f.analyzed_at), COUNT(*), ?
+              FROM chunk_facets f
+              JOIN chunks c ON c.id = f.chunk_id
+             GROUP BY f.chunk_id
+            """,
+            (ENGINE_VERSION,),
+        )
 
     def _setup_vectors(self, dim: int | None) -> None:
         """Load sqlite-vec and size the vector table to the active model dimension."""
@@ -1166,10 +1219,79 @@ class Database:
             self._conn.commit()
         return len(facets)
 
-    def analyzed_chunk_ids(self, model: str = "") -> set[int]:
-        """Chunks that already have facets, so an incremental run can skip them."""
-        rows = self.query("SELECT DISTINCT chunk_id FROM chunk_facets")
+    def record_analysis(
+        self,
+        chunk_id: int,
+        *,
+        facet_count: int,
+        engine_version: str = ENGINE_VERSION,
+        analyzed_at: str | None = None,
+    ) -> None:
+        """Mark one chunk as analysed, **even when extraction produced nothing**.
+
+        This row is the whole point of the ``chunk_analysis`` table: "already analysed" is a
+        recorded fact rather than an inference from "has facet rows". A chunk whose text yields
+        no facets (the evaluation's Cargo directory-tree fence) is analysed once and then skipped
+        forever, instead of being re-extracted on every pass.
+        """
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO chunk_analysis(chunk_id, analyzed_at, facet_count, engine_version)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(chunk_id) DO UPDATE SET
+                    analyzed_at = excluded.analyzed_at,
+                    facet_count = excluded.facet_count,
+                    engine_version = excluded.engine_version
+                """,
+                (
+                    int(chunk_id),
+                    analyzed_at or utc_now(),
+                    int(facet_count),
+                    str(engine_version),
+                ),
+            )
+            self._conn.commit()
+
+    def analyzed_chunk_ids(self, engine_version: str = ENGINE_VERSION) -> set[int]:
+        """Chunks already analysed **by the current extractor**.
+
+        Reading ``chunk_analysis`` rather than ``chunk_facets`` is what makes the second analysis
+        pass touch zero chunks. The ``engine_version`` filter is the deliberate-invalidation hook:
+        bump :data:`ENGINE_VERSION` and every chunk is re-analysed exactly once.
+        """
+        if not engine_version:
+            rows = self.query("SELECT chunk_id FROM chunk_analysis")
+        else:
+            rows = self.query(
+                "SELECT chunk_id FROM chunk_analysis WHERE engine_version = ?",
+                (str(engine_version),),
+            )
         return {int(row["chunk_id"]) for row in rows}
+
+    def analysis_state(self, chunk_id: int) -> sqlite3.Row | None:
+        rows = self.query("SELECT * FROM chunk_analysis WHERE chunk_id = ?", (int(chunk_id),))
+        return rows[0] if rows else None
+
+    def analysis_counts(self) -> dict[str, int]:
+        """``{engine_version: chunks}`` - how much of the corpus each extractor has covered."""
+        rows = self.query(
+            "SELECT engine_version, COUNT(*) AS total FROM chunk_analysis GROUP BY engine_version"
+        )
+        return {str(row["engine_version"]): int(row["total"]) for row in rows}
+
+    def unanalyzed_chunk_count(self, engine_version: str = ENGINE_VERSION) -> int:
+        row = self.query(
+            """
+            SELECT COUNT(*) AS total FROM chunks c
+             WHERE NOT EXISTS (
+                   SELECT 1 FROM chunk_analysis a
+                    WHERE a.chunk_id = c.id AND a.engine_version = ?
+             )
+            """,
+            (str(engine_version),),
+        )[0]
+        return int(row["total"])
 
     def facets_for_chunk(self, chunk_id: int) -> list[sqlite3.Row]:
         return self.query(

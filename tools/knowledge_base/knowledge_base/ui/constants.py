@@ -66,6 +66,10 @@ HEAVY_OPS = {
     "apply_suggestions",
     "accept_proposals",
     "export_model_pack",
+    # 定时扫描: one pass walks every source folder and can import files, so the manual 「立即扫描」
+    # button runs it as a heavy job like an import. The timer's own ticks go through
+    # ``_watch_tick`` instead, which keeps its own "one pass at a time" guard.
+    "watch_scan",
 }
 
 # A modal dialog needs a human. When the window runs offscreen (automated verification) a

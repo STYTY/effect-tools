@@ -8,6 +8,7 @@ be read as "the window does X" wherever it was moved to.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -51,6 +52,12 @@ DEFAULT_WINDOW_MAX = (2200, 1400)
 
 #: How much of the available screen the window asks for on first show.
 DEFAULT_WINDOW_FRACTION = 0.9
+
+#: The periodic scan (定时扫描) runs through the backend, never on the GUI thread. These two are
+#: only fallbacks: the real interval comes from ``watch_status``, because the settings dialog owns
+#: the control. The floor exists so a damaged/absent value cannot turn the timer into a spin.
+WATCH_DEFAULT_INTERVAL = 20.0
+WATCH_MIN_INTERVAL = 5.0
 
 
 class KnowledgeBaseWindow(
@@ -123,6 +130,11 @@ class KnowledgeBaseWindow(
         self._current_document: dict | None = None
         self._model_status: dict = {}
         self.settings_dialog: SettingsDialog | None = None
+        #: 定时扫描 state. The timer is created in ``_build_ui`` (it needs a parent widget), the
+        #: interval and the enable flag arrive from the backend, and only one pass may be in flight.
+        self._watch_scan_rid: int | None = None
+        self._watch_last_scan_at: float | None = None
+        self._watch_last_error = ""
 
         # Built once, here: the purpose -> handler table that _on_finished looks up. See
         # _build_finish_handlers for why this replaced the if/elif chain it used to be.
@@ -139,6 +151,10 @@ class KnowledgeBaseWindow(
         # First round of queries; everything is asynchronous.
         self.refresh_all()
         QTimer.singleShot(400, lambda: self._submit("model_status", "model_status"))
+        # 定时扫描. Deferred like the model query above rather than submitted here: the worker is
+        # still starting at this point and a reply that never comes would leave the timer stopped
+        # for the whole session. ``_start_watch_timer`` reads the real interval from the reply.
+        QTimer.singleShot(600, self._request_watch_status)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -194,7 +210,21 @@ class KnowledgeBaseWindow(
         self.backend_label = QLabel("● 后端启动中")
         self.backend_label.setObjectName("pillIdle")
         self.statusBar().addPermanentWidget(self.backend_label)
+        # 定时扫描 status. Empty and hidden until there is something to say, so the status bar of
+        # an idle window is exactly what it was before this feature existed.
+        self.watch_label = QLabel("")
+        self.watch_label.setObjectName("watchStatus")
+        self.watch_label.setVisible(False)
+        self.statusBar().addPermanentWidget(self.watch_label)
         self.statusBar().showMessage("就绪")
+
+        # The scanner itself lives in the worker (heavy op ``watch_scan``); this timer only asks for
+        # a pass. It starts **stopped** and stays stopped until ``watch_status`` says the feature is
+        # enabled - the settings dialog owns that switch.
+        self.watch_timer = QTimer(self)
+        self.watch_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self.watch_timer.setInterval(int(WATCH_DEFAULT_INTERVAL * 1000))
+        self.watch_timer.timeout.connect(self._watch_tick)
 
         # A cancel the worker never answers must not strand the window in "busy" forever.
         self._cancel_timer = QTimer(self)
@@ -421,12 +451,15 @@ class KnowledgeBaseWindow(
             payload = data if isinstance(data, dict) else {}
             cancelled = bool(payload.get("cancelled")) or self._cancel_requested
             self._finish_heavy(cancelled=cancelled)
-            self.refresh_all()
-            # New or changed documents should appear in the browsing list straight away.
-            self.browse()
-            # A finished heavy op can change the model state (load, switch, reindex).
-            if purpose in ("load_model", "set_model", "import", "reindex_vectors"):
-                self._submit("model_status", "model_status")
+            if purpose != "watch_scan":
+                # The periodic scan refreshes through its own handler below, which is the one that
+                # knows not to call ``browse()`` while a search is in flight.
+                self.refresh_all()
+                # New or changed documents should appear in the browsing list straight away.
+                self.browse()
+                # A finished heavy op can change the model state (load, switch, reindex).
+                if purpose in ("load_model", "set_model", "import", "reindex_vectors"):
+                    self._submit("model_status", "model_status")
         handler = self._finish_handlers.get(purpose)
         if handler is not None:
             handler(purpose, rid, data)
@@ -435,6 +468,15 @@ class KnowledgeBaseWindow(
 
     def _on_failed(self, rid: int, error: str) -> None:
         purpose = self._purpose.pop(rid, None)
+        if purpose == "watch_scan":
+            # A failed periodic pass is reported quietly: it is background work the user did not
+            # ask for, so it must not raise a modal box or a task report over whatever they are
+            # doing. ``watch_scan`` is heavy, so it has to be handled *before* the heavy branch
+            # below would turn it into a "任务未完成" report.
+            self._on_watch_failed(error)
+            if rid == self._heavy_rid:
+                self._finish_heavy(cancelled=False, message="扫描失败")
+            return
         if rid == self._heavy_rid:
             was_cancelling = self._cancel_requested
             self._finish_heavy(cancelled=was_cancelling, message="已取消" if was_cancelling else "任务失败")
@@ -464,6 +506,211 @@ class KnowledgeBaseWindow(
         self.run_light("agent_queue")
         self.run_light("seed_counts")
 
+    # ------------------------------------------------------------- 定时扫描 (periodic watch)
+
+    # Why this is safe to run automatically, without asking the user first:
+    #
+    # * The worker's scan does exactly two things. It **absorbs** whatever the agent has written
+    #   into the queue - tags, summaries and entities are additive, and an agent ``enrich`` is only
+    #   turned into a *proposal*, which still has to be reviewed and accepted before it can change a
+    #   locked paragraph. Nothing the user wrote is rewritten by a pass.
+    # * The other half is the ordinary incremental import, which is content-hash addressed and
+    #   idempotent: a no-change pass over 60 documents measured 0.02-0.05 s, so a tick that finds
+    #   nothing costs less than a repaint. Files modified in the last few seconds are skipped by the
+    #   scanner's own settle guard, so a half-written file is never imported.
+    #
+    # What the window must not do is *interfere*: a background pass may never steal the search box,
+    # flip the results view away from an in-flight search, or start a second pass while one is
+    # still running. The three guards below (``_search_rid``, ``_heavy_rid``, and this timer's own
+    # rid) are what keep that promise - a previous bug where a background refresh wiped the search
+    # box is exactly the failure mode being avoided.
+
+    def _request_watch_status(self) -> None:
+        """Ask for the scanner's interval/enable state; the settings dialog owns both."""
+        from knowledge_base.ops.registry import OPS
+
+        if "watch_status" not in OPS or not self.client.is_alive():
+            # The scanner core may not be part of this build. Do not submit an unknown op: the
+            # worker would answer "unknown operation" and put an error in the status bar on every
+            # single start-up. The timer simply stays stopped.
+            return
+        self._submit("watch_status", "watch_status")
+
+    def _yield_to_watch_scan(self) -> None:
+        """Give the backend's single heavy slot back before the user's own heavy op is submitted.
+
+        The worker runs **one** heavy operation at a time and answers a second one with
+        「已有重任务在进行中」. ``_watch_tick`` already refuses to start a pass while ``_heavy_rid`` is
+        set, so a scan can never stack on top of a user's job - but the reverse was open: an import
+        started while a background pass happened to be running was *rejected* rather than run. The
+        pass is usually sub-second, which is exactly why this was easy to miss.
+
+        A pass is idempotent and cheap, so the cheap side gives way: the in-flight scan is asked to
+        stop (the worker's cancel path answers a cancelled heavy job with a result, so nothing is
+        stranded), the window stops waiting for its reply - the user's job is what the busy state and
+        the progress bar must now describe - and the next tick simply runs the pass again. The reply
+        to the forgotten scan is ignored: ``_finish_watch_scan`` only acts on the rid it is waiting
+        for, and ``_on_finished`` only treats a job as "the" heavy job while ``_heavy_rid`` matches.
+        """
+        scan_rid = self._watch_scan_rid
+        if scan_rid is None:
+            return
+        self._watch_scan_rid = None
+        try:
+            self.client.cancel(scan_rid)
+        except Exception:  # noqa: BLE001 - a failed cancel must not stop the user's request
+            pass
+        if self.statusBar().currentMessage() == "任务已提交到后端进程…":
+            # Rare, and only when a scan and a click land in the same instant: the message the
+            # heavy path just wrote would otherwise still claim the scan is on its way.
+            self.statusBar().showMessage("已让出后台扫描，继续当前任务…", 4000)
+
+    def run_heavy(self, op: str, **args) -> None:
+        """Submit a heavy operation, first giving the background scan's slot back.
+
+        This override is one line of intent around the mixin's implementation: the worker runs one
+        heavy operation at a time, so a user's job submitted while a periodic pass is in flight
+        would be *refused* by the worker instead of running. The pass is idempotent and sub-second,
+        so it is the side that yields (see :meth:`_yield_to_watch_scan`).
+        """
+        self._yield_to_watch_scan()
+        super().run_heavy(op, **args)
+
+    def _watch_tick(self) -> None:
+        """One timer tick: ask for a scan, unless something is already using the backend."""
+        if not self.client.is_alive():
+            return
+        # Do not stack passes: one scan at a time. ``_heavy_rid`` covers *every* heavy operation,
+        # so an import or a model load in progress also suppresses this tick - the worker accepts
+        # only one heavy job at a time and would reject the scan anyway.
+        if self._heavy_rid is not None or self._watch_scan_rid is not None:
+            return
+        self._watch_scan_rid = self._submit("watch_scan", "watch_scan")
+
+    def _on_watch_status(self, data: object) -> None:
+        """Start, re-arm or stop the timer from the scanner's own report."""
+        payload = data if isinstance(data, dict) else {}
+        enabled = bool(payload.get("enabled", False))
+        interval = self._watch_seconds(payload.get("interval"), WATCH_DEFAULT_INTERVAL)
+        self.watch_timer.setInterval(int(max(interval, WATCH_MIN_INTERVAL) * 1000))
+        if enabled:
+            self.watch_timer.start()
+        else:
+            self.watch_timer.stop()
+        if payload.get("last_error"):
+            self._watch_report_error(str(payload["last_error"]))
+        self._render_watch_status(payload)
+
+    def _on_watch_finished(self, data: object) -> None:
+        """A scan reply: show what it did, then refresh only what can have changed."""
+        self._watch_scan_rid = None
+        payload = data if isinstance(data, dict) else {}
+        if payload.get("last_error"):
+            self._watch_report_error(str(payload["last_error"]))
+        # The reply carries the enable flag as well, so switching the feature off in the settings
+        # dialog stops the timer on the very next pass - there is no second source of truth here.
+        if "enabled" in payload:
+            self.watch_timer.setInterval(
+                int(max(self._watch_seconds(payload.get("interval"), WATCH_DEFAULT_INTERVAL), WATCH_MIN_INTERVAL) * 1000)
+            )
+            if payload.get("enabled"):
+                self.watch_timer.start()
+            else:
+                self.watch_timer.stop()
+        self._render_watch_status(payload)
+        self._watch_refresh(payload)
+
+    def _on_watch_failed(self, error: str) -> None:
+        self._watch_scan_rid = None
+        self._watch_report_error(error)
+
+    def _watch_refresh(self, payload: dict) -> None:
+        """Refresh the views a scan can have changed, without disturbing a search.
+
+        ``refresh_all`` is a set of read-only light queries and never touches the search box, so it
+        is always safe. ``browse()`` is not: it puts the browsing view in front and relabels the
+        hint, so calling it while a search is in flight would replace the results the user is
+        looking at - the exact regression this guard exists for.
+        """
+        self.refresh_all()
+        self._schedule_tree_render()
+        changed = bool(
+            payload.get("absorbed_documents")
+            or payload.get("added")
+            or payload.get("updated")
+        )
+        if not changed:
+            return
+        if self._search_rid is not None or self.search_input.text().strip():
+            # The user is searching (or has a query typed): the refresh above is enough, and the
+            # search stays exactly where it was.
+            return
+        self.browse()
+
+    def _watch_report_error(self, error: str) -> None:
+        """Show a scan error once, not on every tick."""
+        if not error or error == self._watch_last_error:
+            return
+        self._watch_last_error = error
+        self.statusBar().showMessage(f"定时扫描失败：{error}", 10000)
+
+    def _render_watch_status(self, payload: dict) -> None:
+        """The 上次扫描 … line: elapsed time plus what the pass actually did."""
+        last = self._watch_at(payload.get("last_scan_at"))
+        if last is None:
+            # Nothing recorded itself as a scan *source* - a scan that found nothing leaves this
+            # blank and, with it, the label hidden.
+            self.watch_label.clear()
+            self.watch_label.setVisible(False)
+            return
+        self._watch_last_scan_at = last
+        seconds = max(0, int(time.time() - last))
+        parts = [f"上次扫描 {seconds} 秒前"]
+        absorbed = int(payload.get("absorbed_documents") or 0)
+        added = int(payload.get("added") or 0)
+        updated = int(payload.get("updated") or 0)
+        if absorbed:
+            parts.append(f"吸收 {absorbed} 篇")
+        if added:
+            parts.append(f"新增 {added} 篇")
+        if updated:
+            parts.append(f"更新 {updated} 篇")
+        text = " · ".join(parts)
+        self.watch_label.setText(text)
+        self.watch_label.setToolTip(f"定时扫描：每 {self.watch_timer.interval() // 1000} 秒检查一次")
+        self.watch_label.setVisible(True)
+
+    @staticmethod
+    def _watch_seconds(value: object, fallback: float) -> float:
+        """A positive interval from the reply, or the fallback."""
+        try:
+            number = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return fallback
+        return number if number > 0 else fallback
+
+    @staticmethod
+    def _watch_at(value: object) -> float | None:
+        """``last_scan_at`` as a local monotonic-ish epoch, accepting float or ISO text."""
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            pass
+        from datetime import datetime
+
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed.timestamp()
+
     def _render_stats(self) -> None:
         stats = self._stats
         text = (
@@ -486,6 +733,9 @@ class KnowledgeBaseWindow(
         self._submit(op, op, **args)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        # ``shutdown`` is idempotent and this is no longer the only caller: ``main._terminate``
+        # calls it again on the way out, because Qt does not always deliver ``closeEvent`` and
+        # ``os._exit`` used to skip the shutdown entirely, orphaning the worker process.
         try:
             self.client.shutdown()
         except Exception:  # noqa: BLE001
@@ -539,6 +789,11 @@ class KnowledgeBaseWindow(
             "list_facets": self._finish_list_facets,
             "document_facets": self._finish_document_facets,
             "collection_write": self._finish_collection_write,
+            # 定时扫描: the light status query arms the timer, the scan reply decides what to
+            # redraw. ``watch_scan`` is overridden here *before* the heavy fallback is filled in
+            # below, so it never goes through the generic "task finished" report.
+            "watch_status": self._finish_watch_status,
+            "watch_scan": self._finish_watch_scan,
         }
         for heavy_op in HEAVY_OPS:
             handlers.setdefault(heavy_op, self._finish_heavy_result)
@@ -547,6 +802,15 @@ class KnowledgeBaseWindow(
     def _finish_search(self, _purpose: str, rid: int, data: object) -> None:
         if rid == self._search_rid:
             self._render_hits(data if isinstance(data, dict) else {})
+
+    def _finish_watch_status(self, _purpose: str, _rid: int, data: object) -> None:
+        self._on_watch_status(data)
+
+    def _finish_watch_scan(self, _purpose: str, rid: int, data: object) -> None:
+        # ``_watch_scan_rid`` is the guard that stops a later tick from stacking a second pass; a
+        # reply that is not the one we are waiting for must not clear it.
+        if self._watch_scan_rid is None or rid == self._watch_scan_rid:
+            self._on_watch_finished(data)
 
     def _finish_stats(self, _purpose: str, _rid: int, data: object) -> None:
         self._stats = data if isinstance(data, dict) else {}
