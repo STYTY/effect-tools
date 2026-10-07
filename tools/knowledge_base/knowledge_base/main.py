@@ -58,8 +58,8 @@ __all__ = [
 ]
 
 
-def _parse_launch_args(argv: list[str]) -> tuple[Path | None, str | None, Path | None, Path | None]:
-    """Accept ``--db``, ``--model-cache``, ``--selftest`` and ``--corpus``."""
+def _parse_launch_args(argv: list[str]) -> tuple[Path | None, str | None, Path | None, Path | None, bool]:
+    """Accept ``--db``, ``--model-cache``, ``--selftest``, ``--corpus`` and ``--windowed``."""
     import argparse
 
     parser = argparse.ArgumentParser(add_help=False)
@@ -67,12 +67,20 @@ def _parse_launch_args(argv: list[str]) -> tuple[Path | None, str | None, Path |
     parser.add_argument("--model-cache", default=None)
     parser.add_argument("--selftest", default=None)
     parser.add_argument("--corpus", default=None)
+    #: The knowledge base starts **maximised** (the user asked for 全屏; maximised keeps the title bar
+    #: and the taskbar, which is what a desktop utility should do, and F11 gives true fullscreen).
+    #: ``--windowed`` is the escape hatch: it opens at ~90% of the screen instead, so a specific size
+    #: can still be captured from the packaged exe, and so an automated run can keep full control of
+    #: the geometry. The maximise call lives here - in the real application's entry path - and never
+    #: in the widget, because the verification harness builds the window and then resizes it.
+    parser.add_argument("--windowed", "--no-maximize", dest="windowed", action="store_true")
     known, _remaining = parser.parse_known_args(argv[1:])
     return (
         Path(known.db) if known.db else None,
         known.model_cache,
         Path(known.selftest) if known.selftest else None,
         Path(known.corpus) if known.corpus else None,
+        bool(known.windowed),
     )
 
 
@@ -103,7 +111,7 @@ def main() -> int:
 
     mp.freeze_support()
 
-    db_path, model_cache, selftest_report, corpus = _parse_launch_args(sys.argv)
+    db_path, model_cache, selftest_report, corpus, windowed = _parse_launch_args(sys.argv)
 
     if selftest_report is not None:
         from knowledge_base.cli import selftest
@@ -117,7 +125,16 @@ def main() -> int:
     app.setApplicationName("effect-tools-knowledge-base")
     app.setWindowIcon(asset_icon("knowledge-base"))
     window = KnowledgeBaseWindow(db_path=db_path, model_cache=model_cache)
-    window.show()
+    # The opening policy lives here, in the application entry path, and not in the widget:
+    # ``KnowledgeBaseWindow`` is constructed and then resized by every verification script under
+    # ``_bootstrap``, so a widget that maximised itself on show would silently change what each of
+    # those screenshots and geometry assertions is looking at. The offscreen platform (headless
+    # verification) is never maximised either.
+    if windowed or HEADLESS:
+        window.apply_windowed_size()
+        window.show()
+    else:
+        window.showMaximized()
     return _terminate(app.exec())
 
 

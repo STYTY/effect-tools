@@ -13,6 +13,7 @@ from typing import Callable
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
+    QApplication,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -29,7 +30,11 @@ from knowledge_base.ui.analysis import AnalysisMixin
 from knowledge_base.ui.browse import BrowseMixin
 from knowledge_base.ui.constants import HEADLESS, HEAVY_OPS, asset_icon
 from knowledge_base.ui.help import HelpMixin
-from knowledge_base.ui.panels import PanelsMixin
+from knowledge_base.ui.panels import (
+    RESULTS_COLUMN_MAX_PX,
+    TREE_COLUMN_MAX_PX,
+    PanelsMixin,
+)
 from knowledge_base.ui.preview import PreviewMixin
 from knowledge_base.ui.review import ReviewMixin
 from knowledge_base.ui.seeds import SeedsMixin
@@ -37,6 +42,15 @@ from knowledge_base.ui.settings import SettingsDialog, SettingsMixin
 from knowledge_base.ui.suggestions import SuggestionsMixin
 from knowledge_base.ui.tasks import TaskMixin
 from knowledge_base.ui.theme import ThemeMixin
+
+#: The narrowest and widest a window may open at. The floor is the documented minimum size; the
+#: ceiling stops the initial window from being a wall on a very large canvas, because past ~2200 px
+#: the extra width is reading-column margin anyway (``READING_MEASURE_PX`` caps the line at 760 px).
+DEFAULT_WINDOW_MIN = (1240, 760)
+DEFAULT_WINDOW_MAX = (2200, 1400)
+
+#: How much of the available screen the window asks for on first show.
+DEFAULT_WINDOW_FRACTION = 0.9
 
 
 class KnowledgeBaseWindow(
@@ -73,6 +87,10 @@ class KnowledgeBaseWindow(
         self._browse_rid: int | None = None
         self._count_rid: int | None = None
         self._stats: dict = {}
+        #: Documents in the whole scope of the last browse reply, and whether one ever arrived.
+        #: Together with ``_stats`` these decide the first-run empty state.
+        self._browse_total = 0
+        self._browse_seen = False
         self._collections: list[dict] = []
         self._tags: list[dict] = []
         self._recent: list[dict] = []
@@ -87,6 +105,8 @@ class KnowledgeBaseWindow(
         self._tree_dirty = False
         self.suggestion_dialog = None
         self.suggestion_list = None
+        #: Last pending-suggestion reply, so a reopened dialog can redraw before the new one lands.
+        self._suggestions: list[dict] = []
         self.proposals_dialog = None
         self.proposals_list = None
         self._proposals: list[dict] = []
@@ -125,14 +145,33 @@ class KnowledgeBaseWindow(
         layout = QVBoxLayout(root)
         layout.setContentsMargins(20, 18, 20, 14)
         layout.setSpacing(12)
-        layout.addWidget(self._build_header())
-        layout.addWidget(self._build_toolbar())
+        # One chrome block instead of a title panel + a 12 px gap + a toolbar: see
+        # ``PanelsMixin._build_header`` for the row budget and the two measured deviations from the
+        # wireframe (102 px instead of 84; the statistics string moved into a tooltip).
+        self.top_bar = self._build_header()
+        layout.addWidget(self.top_bar)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(self._build_tree_panel())
         splitter.addWidget(self._build_results_panel())
         splitter.addWidget(self._build_preview_panel())
-        splitter.setSizes([280, 440, 460])
+        # Column policy, not proportional stretching (P1-1 partially landed here because the caps
+        # are what make a 2560 px canvas behave). Measured behaviour today: the request
+        # ``setSizes([280, 440, 460])`` at 1600 px lands at ``[360, 560, 642]`` because the surplus
+        # is distributed in proportion to the *requested* widths (``logs/splitter-probe.txt``), so a
+        # request is not a size. The caps are: the tree is navigation and stops at 320 px, the
+        # document list stops at 620 px, and everything left over goes to the reading column, whose
+        # *text* is then capped separately by ``_apply_reading_measure``.
+        self.tree_panel = splitter.widget(0)
+        self.results_panel = splitter.widget(1)
+        self.preview_panel = splitter.widget(2)
+        self.tree_panel.setMaximumWidth(TREE_COLUMN_MAX_PX)
+        self.results_panel.setMaximumWidth(RESULTS_COLUMN_MAX_PX)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 0)
+        splitter.setStretchFactor(2, 1)
+        splitter.setSizes(self._column_request(1600))
+        self.splitter = splitter
         layout.addWidget(splitter, 1)
         self.setCentralWidget(root)
 
@@ -161,6 +200,140 @@ class KnowledgeBaseWindow(
         self._cancel_timer = QTimer(self)
         self._cancel_timer.setInterval(500)
         self._cancel_timer.timeout.connect(self._check_cancel_deadline)
+
+    # ------------------------------------------------------- opening size & columns
+
+    def _column_request(self, width: int) -> list[int]:
+        """How much of ``width`` each column asks for, honouring the caps.
+
+        The numbers are requests, not promises (Qt re-distributes the surplus in proportion to
+        them), so the caps set in ``_build_ui`` are what actually bound the tree and the list.
+        What this decides is the *flavour* of the opening layout: two narrow navigation columns and
+        a reading column that takes everything else. Measured outcome at 1600 px:
+        ``setSizes([280, 420, 860])`` -> ``[280, 420, 862]``.
+        """
+        available = max(width - 40, 600)          # the central layout's 20 px side margins
+        # The floors are what the 1240x760 minimum needs, and they are measured, not chosen
+        # (``_bootstrap/layout-verify.py``): requesting 280/420 there leaves the reading column at
+        # 485 px, i.e. a 29.9-glyph line, below the readable band, and it also pushes the preview
+        # header (480 px of controls) out of its 461 px panel. 240/320 gives the reading column
+        # 640 px -> a 40.2-glyph line and a header that fits. At 1600 px and above the request is the
+        # planned 280/420, which the splitter reproduces exactly ([280, 420, 862] measured).
+        tree_floor = 240 + max(0, min(1.0, (available - 1200) / 360)) * 40
+        results_floor = 320 + max(0, min(1.0, (available - 1200) / 360)) * 100
+        tree = min(TREE_COLUMN_MAX_PX, max(int(tree_floor), available * 20 // 100))
+        results = min(RESULTS_COLUMN_MAX_PX, max(int(results_floor), available * 26 // 100))
+        return [tree, results, max(available - tree - results, 360)]
+
+    def windowed_size(self) -> tuple[int, int]:
+        """The size this window should take when it is *not* maximised.
+
+        A fixed 1600x1000 wastes a 27" canvas and overflows a small laptop, so the size is derived
+        from the screen: 90% of the *available* geometry (desktop minus taskbar), clamped to
+        ``DEFAULT_WINDOW_MIN`` / ``DEFAULT_WINDOW_MAX``. ``availableGeometry`` is also the
+        scale-independent number - Qt reports it in logical pixels, so a 3840x2160 panel at 150% and
+        a 2560x1440 panel at 100% both present 2560x1440 here and get the same window.
+
+        This is deliberately a *query*, not an action. The normal start is maximised, and the
+        measurement harness constructs the window itself and then resizes it, so nothing in the
+        widget may move or resize anything on its own - see ``apply_windowed_size``.
+        """
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return DEFAULT_WINDOW_MIN
+        available = screen.availableGeometry()
+        if available.width() <= 200 or available.height() <= 200:
+            return DEFAULT_WINDOW_MIN
+        return (
+            max(DEFAULT_WINDOW_MIN[0],
+                min(int(available.width() * DEFAULT_WINDOW_FRACTION), DEFAULT_WINDOW_MAX[0])),
+            max(DEFAULT_WINDOW_MIN[1],
+                min(int(available.height() * DEFAULT_WINDOW_FRACTION), DEFAULT_WINDOW_MAX[1])),
+        )
+
+    def apply_windowed_size(self) -> tuple[int, int]:
+        """Size and centre the window on the current screen, and return the size used.
+
+        Called only by the application entry point, and only when the user asked for a window rather
+        than the maximised default (``--windowed``). The widget never calls it: the verification
+        harness builds the window and resizes it, so a widget that sizes itself on show would silently
+        change every screenshot and geometry assertion in the suite.
+        """
+        width, height = self.windowed_size()
+        self.resize(width, height)
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            frame = self.frameGeometry()
+            frame.moveCenter(screen.availableGeometry().center())
+            self.move(frame.topLeft())
+        self.splitter.setSizes(self._column_request(width))
+        return width, height
+
+    # ------------------------------------------------------------- full screen
+
+    def _toggle_fullscreen(self) -> None:
+        """F11 toggles true fullscreen; Esc leaves it (see ``_clear_search``).
+
+        Fullscreen is deliberately *not* the default: a desktop utility that hides its title bar and
+        covers the taskbar is harder to switch away from, and the user's 全屏 is met by the
+        maximised start. The window size is restored from ``_windowed_geometry`` on the way back.
+        """
+        if self.isFullScreen():
+            self.showNormal()
+            saved = getattr(self, "_windowed_geometry", None)
+            if saved is not None and saved.isValid():
+                self.setGeometry(saved)
+            self.statusBar().showMessage("已退出全屏（F11 可再次进入）。", 5000)
+            return
+        self._windowed_geometry = self.geometry()
+        self.showFullScreen()
+        self.statusBar().showMessage("全屏（F11 或 Esc 退出）。", 5000)
+
+    def _install_shortcuts(self) -> None:
+        """Keyboard-first browsing: the library should be navigable without the mouse.
+
+        ``F11`` is free among these (``F1`` opens help and ``F5`` refreshes); it toggles true
+        fullscreen. ``Esc`` already clears the search box, and it leaves fullscreen first when the
+        window is fullscreen - see ``BrowseMixin._clear_search``.
+        """
+        from PySide6.QtGui import QKeySequence, QShortcut
+
+        for sequence, slot in (
+            ("Ctrl+F", self._focus_search),
+            ("Esc", self._clear_search),
+            ("F5", self.refresh_all),
+            ("F1", self.open_help),
+            ("F11", self._toggle_fullscreen),
+            ("Alt+Right", lambda: self._step_document(1)),
+            ("Alt+Left", lambda: self._step_document(-1)),
+            ("Ctrl+E", lambda: self.browse()),
+        ):
+            QShortcut(QKeySequence(sequence), self, activated=slot)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        """Keep the reading measure centred and the title fitted as the window changes width."""
+        super().resizeEvent(event)
+        if hasattr(self, "preview") and hasattr(self, "preview_panel"):
+            self._apply_reading_measure()
+            self._elide_doc_title()
+            if getattr(self, "scope_detail", None) is not None:
+                self._render_scope_chip()
+
+    def column_widths(self) -> dict:
+        """The measured column geometry, for the layout harness and for a future persistence pass.
+
+        Persisting these raw pixels would be the mistake the redesign warns about: a layout saved on
+        a 1240 px window must not come back mangled on a 2560 px one. So the *fractions* travel with
+        the pixels, and a restore path should clamp on the current screen's width rather than
+        replaying the numbers.
+        """
+        sizes = self.splitter.sizes()
+        total = sum(sizes) or 1
+        return {
+            "pixels": sizes,
+            "fractions": [round(size / total, 4) for size in sizes],
+            "window": [self.width(), self.height()],
+        }
 
     def _install_shortcuts(self) -> None:
         """Keyboard-first browsing: the library should be navigable without the mouse."""
@@ -301,6 +474,12 @@ class KnowledgeBaseWindow(
             text += f" / 已删除 {stats['deleted_documents']}"
         text += "  ·  向量索引：" + ("已启用" if stats.get("vectors") else "未启用")
         self.stats_label.setText(text)
+        # The statistics and the database path used to occupy the most prominent line of the window
+        # (81 characters, ~500 px). They are still here - still refreshed, still readable by the
+        # harness - but as the app name's tooltip instead of as a row that competed with the search
+        # field for width. See ``PanelsMixin._build_header``.
+        self.app_title.setToolTip(f"{text}\n数据库：{self.db_path}")
+        self.backend_label.setToolTip(f"{self.db_path}\n{text}")
 
     def run_light(self, op: str, **args) -> None:
         """A quick operation that does not need the busy state."""
@@ -372,6 +551,11 @@ class KnowledgeBaseWindow(
     def _finish_stats(self, _purpose: str, _rid: int, data: object) -> None:
         self._stats = data if isinstance(data, dict) else {}
         self._render_stats()
+        # The document count is the one signal that decides the first-run empty state, and it
+        # arrives here - so this is where the panel is switched, with no extra request in
+        # refresh_all. It disappears the moment the count is non-zero and returns if it drops
+        # back to zero (a purged or switched database).
+        self._render_empty_state()
 
     def _finish_collections(self, _purpose: str, _rid: int, data: object) -> None:
         self._collections = data if isinstance(data, list) else []
@@ -426,15 +610,10 @@ class KnowledgeBaseWindow(
         self.lock_button.setText("取消锁定" if self._lock_target_locked else "锁定检阅")
 
     def _finish_analyze(self, _purpose: str, _rid: int, data: object) -> None:
-        self._show_task_report(
-            "智能梳理完成",
-            f"扫描 {data.get('scanned_documents')} 篇 · 处理 {data.get('chunks')} 个文本块"
-            f"（跳过 {data.get('skipped_chunks')} 个未变化）\n"
-            f"抽取 {data.get('facets')} 条（关键词 {data.get('keywords')}）\n"
-            f"归档建议 {data.get('suggestions')} 条（方法 {data.get('method')}）\n"
-            + (f"{data.get('agent')}\n" if data.get("agent") else "")
-            + f"耗时 {data.get('seconds')}s",
-        )
+        payload = data if isinstance(data, dict) else {}
+        # The wording (including why a run can legitimately produce zero suggestions) lives in the
+        # analysis module, next to the method names it quotes.
+        self._show_task_report("智能梳理完成", self.analyze_report(payload))
         self._submit("suggestions", "list_suggestions", status="pending")
 
     def _finish_suggestions(self, _purpose: str, _rid: int, data: object) -> None:

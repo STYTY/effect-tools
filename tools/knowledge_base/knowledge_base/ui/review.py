@@ -10,6 +10,11 @@ a summary line. Accept/reject themselves go to the backend (acceptance rewrites 
 rebuilds the index), and the reply carries the remaining queue, so the dialog redraws from the
 answer instead of guessing.
 
+Accepting is not a neutral choice, so the dialog says so in one plain sentence: the new text is
+written **and the chunk is re-locked at the new hash**, which is what decides whether later syncs
+may touch it again. Rejecting changes nothing and does not re-queue the same proposal. That
+consequence used to be implicit in the schema; a user cannot be expected to infer it.
+
 The same module owns the preview pane's lock button, because locking is the action that *creates*
 the situation this dialog reviews: you lock what you have read, and everything else follows.
 """
@@ -133,15 +138,26 @@ class ReviewMixin:
         buttons.addStretch()
         buttons.addWidget(close)
 
+        # The consequence of accepting is a *write* plus a *re-lock*, which is what decides whether
+        # future syncs may still touch this chunk. It used to be implicit in the schema; it is one
+        # sentence here because it changes what the tool will do to the file afterwards.
         note = QLabel(
-            "已检阅的内容不会被静默覆盖：源文件或智能体的改动会先出现在这里。"
-            "接受会写入新内容并按新哈希重新锁定；拒绝则保持现状，且同一条提案不会再次出现。"
+            "接受后会采用新内容并重新锁定，之后的增量同步不会再覆盖它；"
+            "拒绝则保持现状，同一提案不会再次出现。"
         )
         note.setObjectName("subtitle")
         note.setWordWrap(True)
+        # The mechanism, one line further down, for the reader who wants the why as well as the what.
+        mechanism = QLabel(
+            "已检阅的内容不会被静默覆盖：源文件或智能体的改动会先出现在这里，"
+            "由你逐条决定是否写入。"
+        )
+        mechanism.setObjectName("subtitleSmall")
+        mechanism.setWordWrap(True)
 
         layout = QVBoxLayout(dialog)
         layout.addWidget(note)
+        layout.addWidget(mechanism)
         layout.addWidget(self.proposals_list, 2)
         layout.addWidget(comparison, 3)
         layout.addWidget(self.proposal_hint)

@@ -93,9 +93,20 @@ class SettingsDialog(QDialog):
         self.db_value.setWordWrap(True)
         restart = QPushButton("重启后端进程")
         restart.clicked.connect(self._restart_backend)
+        # 「更换数据库…」 used to sit in the top bar next to 帮助/设置. Now that the top bar carries
+        # the search field instead, the action lives where its consequence is explained - next to the
+        # database path it replaces. Same slot, so nothing about switching changed.
+        change_db = QPushButton("更换数据库…")
+        change_db.setToolTip("选择或新建一个 SQLite 数据库文件，后端会重启并连到它。")
+        change_db.clicked.connect(self._change_database)
+        db_actions = QHBoxLayout()
+        db_actions.setContentsMargins(0, 0, 0, 0)
+        db_actions.addWidget(restart)
+        db_actions.addWidget(change_db)
+        db_actions.addStretch()
         backend_form.addRow("后端进程", self.backend_value)
         backend_form.addRow("数据库", self.db_value)
-        backend_form.addRow("", restart)
+        backend_form.addRow("", self._wrap(db_actions))
         layout.addWidget(backend_box)
 
         # ---- agent bridge ----------------------------------------------

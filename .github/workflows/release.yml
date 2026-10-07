@@ -1,3 +1,18 @@
+# Release build: both Windows installers, produced entirely by CI.
+#
+# The portable (onedir) payload is built by scripts/build_portable.ps1. It used to be produced by
+# a script that lived outside the repository with the developer's checkout path hard-coded, so CI
+# could only build the onefile variant - which does not run on a machine whose temp directory is
+# locked down, and which never contained the preset model. Two artefacts come out of every run:
+#
+#   effect-tools-setup.exe             slim; the knowledge base downloads the model on first use
+#   effect-tools-setup-with-model.exe  same payload plus models--Qdrant--bge-small-zh-v1.5
+#
+# The model is fetched through the project's own downloader (tools/knowledge_base, model_store),
+# not by curl: it defaults to the hf-mirror.com source and resumes chunked ranged requests, which
+# is what makes a ~90 MB ONNX file survive a flaky runner network. A failed download must not cost
+# us the slim installer, so that step is continue-on-error and a "fail loudly" step at the end
+# turns a missing second artefact into a red job with an explanation.
 name: Build and Release
 
 on:
@@ -37,6 +52,11 @@ jobs:
           python-version: "3.12"
           cache: pip
 
+      # requirements.txt carries the pinned build environment (PySide6, PyInstaller, numpy,
+      # fastembed, onnxruntime, sqlite-vec, markdown-it-py, pygments, requests) and it is what the
+      # local build is measured against, so the release uses the same file rather than a second,
+      # drifting list. `pip install -e .` matches ci.yml and makes the package importable for
+      # scripts/validate.py.
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -58,14 +78,118 @@ jobs:
           Expand-Archive -LiteralPath "$bin/$asset" -DestinationPath $bin
           Remove-Item -LiteralPath "$bin/$asset"
 
-      - name: Validate and build
-        run: python scripts/build_exe.py
+      - name: Validate
+        run: python scripts/validate.py
+
+      # -Clean so the runner never reuses a stale cache, -SkipVerify because the WMI window-launch
+      # check needs an interactive desktop that a runner does not have.
+      # Note the invocation form: "./scripts/x.ps1" is rejected by Windows PowerShell, so every
+      # script is started through powershell -File (the form the previous release already used).
+      - name: Build portable payload
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_portable.ps1 -Clean -SkipVerify
 
       - name: Install NSIS
         run: choco install nsis --no-progress --yes
 
-      - name: Build Windows installer
+      - name: Build slim installer
+        shell: pwsh
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_installer.ps1
+
+      # Non-fatal on purpose: without the model the slim installer is still shippable. The failure
+      # is recorded (reason -> step output) and turned into a red job at the end (see "Fail loudly").
+      - name: Download embedding model for the preset-model installer
+        id: model
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $cache = "model-cache"
+          New-Item -ItemType Directory -Force -Path $cache | Out-Null
+          $started = Get-Date
+          # The project's own downloader: hf-mirror.com by default, chunked ranged requests with
+          # resume, and it refuses to call a partial file complete. PYTHONPATH rather than a
+          # sys.path poke so the script stays a single -c/subprocess target. A single-quoted
+          # here-string keeps PowerShell out of the Python source ($ and quotes included).
+          $env:PYTHONPATH = (Join-Path (Get-Location) "tools\knowledge_base")
+          $code = @'
+          import sys
+          from pathlib import Path
+          from knowledge_base import model_store
+
+          result = model_store.download_model('Qdrant/bge-small-zh-v1.5', Path('model-cache'))
+          print('ok=%s source=%s seconds=%.1f' % (result.ok, result.source, result.seconds))
+          if result.reason:
+              print('reason=' + result.reason)
+          sys.exit(0 if result.ok else 1)
+          '@
+          try {
+            $code | python -
+            if ($LASTEXITCODE -ne 0) { throw "model downloader failed (exit $LASTEXITCODE)" }
+            $onnx = Get-ChildItem $cache -Recurse -Filter *.onnx -ErrorAction SilentlyContinue
+            if (-not $onnx) { throw "no .onnx under $cache after a reported success" }
+            foreach ($file in $onnx) { Write-Output ("    {0} ({1:N1} MB)" -f $file.FullName, ($file.Length / 1MB)) }
+            Write-Output ("    model step took {0:N1}s" -f ((Get-Date) - $started).TotalSeconds)
+          } catch {
+            "reason=$($_.Exception.Message)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+            throw
+          }
+
+      - name: Build preset-model installer
+        if: steps.model.outcome == 'success'
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_installer.ps1 -BundleModel -ModelCache model-cache
+
+      - name: Collect artefacts
+        shell: pwsh
+        run: |
+          $small = "installer/output/effect-tools-setup.exe"
+          $large = "installer/output/effect-tools-setup-with-model.exe"
+          $files = @()
+          foreach ($path in $small, $large) {
+            if (Test-Path $path) {
+              $item = Get-Item $path
+              Write-Output ("    {0}  {1} bytes  ({2:N1} MB)" -f $item.Name, $item.Length, ($item.Length / 1MB))
+              $files += $path
+            } else {
+              Write-Output "    MISSING $path"
+            }
+          }
+          $files | Set-Content -Encoding ascii installer-files.txt
+          if (-not $files) { throw "no installer was produced" }
+
+      # Both installers go to the run page as workflow artefacts, so a release is not the only way
+      # to get them.
+      - name: Upload installers as workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: effect-tools-installers
+          path: |
+            installer/output/effect-tools-setup.exe
+            installer/output/effect-tools-setup-with-model.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Summarise what was produced
+        shell: pwsh
+        run: |
+          $body = New-Object System.Collections.Generic.List[string]
+          $body.Add("## effect-tools installers")
+          $body.Add("")
+          $body.Add("| asset | size |")
+          $body.Add("| --- | --- |")
+          foreach ($path in (Get-Content installer-files.txt)) {
+            $item = Get-Item $path
+            $body.Add("| ``$($item.Name)`` | $([math]::Round($item.Length / 1MB, 1)) MB |")
+          }
+          if ((Get-Content installer-files.txt) -notcontains "installer/output/effect-tools-setup-with-model.exe") {
+            $body.Add("")
+            $body.Add("> **effect-tools-setup-with-model.exe was NOT produced**: the embedding model download failed. The slim installer works but downloads the model on first use.")
+          }
+          $body.Add("")
+          $body.Add("Portable payload built by ``scripts/build_portable.ps1 -Clean -SkipVerify`` (onedir).")
+          $text = $body -join "`n"
+          $text | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $text | Set-Content -Path release-notes.md -Encoding utf8
 
       - name: Prepare release metadata
         shell: pwsh
@@ -73,23 +197,55 @@ jobs:
           $sha = "${{ github.event.workflow_run.head_sha || github.sha }}"
           $shortSha = $sha.Substring(0, 7)
           $tag = "main-${{ github.run_number }}-$shortSha"
-          $installer = "installer/output/effect-tools-setup.exe"
-          $checksum = "$installer.sha256"
-          $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
-          "$hash  effect-tools-setup.exe" | Set-Content -Encoding ascii $checksum
+          # One checksum file per artefact, next to it, so each release asset has a sibling .sha256
+          # under the same public name.
+          foreach ($path in (Get-Content installer-files.txt)) {
+            $hash = (Get-FileHash -Algorithm SHA256 $path).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path -Leaf $path)" | Set-Content -Encoding ascii "$path.sha256"
+          }
+          # gh release create cannot overwrite an existing tag. An empty RELEASE_EXISTS means the
+          # release has to be created; a non-empty value means a re-run and only the assets change.
+          "RELEASE_EXISTS=" | Out-File -FilePath $env:GITHUB_ENV -Append
+          if (gh release view $tag 2>$null) {
+            "RELEASE_EXISTS=1" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
           "RELEASE_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "RELEASE_INSTALLER=$installer" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "RELEASE_CHECKSUM=$checksum" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Publish GitHub release
+      - name: Create GitHub release
+        if: env.RELEASE_EXISTS == ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create $env:RELEASE_TAG `
-            $env:RELEASE_INSTALLER `
-            $env:RELEASE_CHECKSUM `
             --target $env:RELEASE_SHA `
             --title "effect-tools $env:RELEASE_TAG" `
-            --generate-notes
+            --notes-file release-notes.md
+
+      # Asset names on the release are the build names: effect-tools-setup.exe and
+      # effect-tools-setup-with-model.exe. --clobber makes a re-run of the same tag idempotent.
+      - name: Attach installers to the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $assets = @()
+          foreach ($path in (Get-Content installer-files.txt)) {
+            $assets += $path
+            $assets += "$path.sha256"
+          }
+          gh release upload $env:RELEASE_TAG @assets --clobber
+          gh release view $env:RELEASE_TAG --json assets --jq '.assets[].name'
+
+      # A release that quietly ships only one installer is worse than a red job, so this runs last
+      # and fails the run with the reason.
+      - name: Fail loudly if the preset-model installer is missing
+        shell: pwsh
+        run: |
+          if ((Get-Content installer-files.txt) -notcontains "installer/output/effect-tools-setup-with-model.exe") {
+            $reason = "${{ steps.model.outputs.reason }}"
+            Write-Output "::error::effect-tools-setup-with-model.exe was not built. The slim effect-tools-setup.exe was built, uploaded and attached, but the release is incomplete."
+            if ($reason) { Write-Output "::error::model download step reported: $reason" }
+            throw "preset-model installer missing (embedding model download failed)"
+          }

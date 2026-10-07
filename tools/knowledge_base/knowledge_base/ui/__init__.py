@@ -9,12 +9,12 @@ module               responsibility
 ===================  ==========================================================================
 ``constants``        role ids, search/sort modes, the tooltips and ``HEADLESS``
 ``theme``            palette, font and the single shared stylesheet
-``panels``           ``CollectionTree`` and the mixins that build the three columns
+``panels``           ``CollectionTree``, the empty state and the mixins that build the three columns
 ``browse``           the tree, the browsing list and search
 ``preview``          the reading pane: rendering, outline, highlights
 ``seeds``            seed examples for a category
-``analysis``         the analysis command and its facet/queue readouts
-``suggestions``      the filing-suggestion dialog
+``analysis``         the analysis command, its facet/queue readouts and its zero-suggestion report
+``suggestions``      the filing-suggestion dialog (high-confidence rows pre-checked)
 ``review``           the change-proposal dialog (the review gate's front end)
 ``help``             the in-app help dialog over ``knowledge_base.help``
 ``settings``         ``SettingsDialog`` and the model/backend lifecycle

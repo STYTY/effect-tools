@@ -141,7 +141,9 @@ class BrowseMixin:
         changed = (kind, new_id, new_tag) != (self._scope_kind, self._scope_id, self._scope_tag)
         self._scope_kind, self._scope_id, self._scope_tag = kind, new_id, new_tag
         self._scope_name = item.text(0).split("  (")[0]
-        self.scope_label.setText(f"当前范围：{self._scope_name}")
+        # One renderer for both displays (the tree's chip and the top bar's breadcrumb) so the two
+        # cannot drift; the string format it writes is the harness contract.
+        self._render_scope_chip()
 
         if not changed and not browse:
             return
@@ -158,7 +160,7 @@ class BrowseMixin:
         self._scope_id = None
         self._scope_tag = None
         self._scope_name = "全部文档"
-        self.scope_label.setText("当前范围：全部文档")
+        self._render_scope_chip()
         self._select_scope(None, "all")
         self.browse()
 
@@ -185,6 +187,10 @@ class BrowseMixin:
 
     def _render_browse(self, payload: dict) -> None:
         self._documents = payload.get("documents") or []
+        # How many documents the whole scope holds (not just this list): the empty-state panel is
+        # decided from this while the stats reply is still on its way.
+        self._browse_total = int(payload.get("total", len(self._documents)) or 0)
+        self._browse_seen = True
         self.browse_view.clear()
         for index, document in enumerate(self._documents):
             item = QTreeWidgetItem(
@@ -204,8 +210,16 @@ class BrowseMixin:
         self.result_hint.setText(
             f"{self._scope_name} · 显示 {len(self._documents)} / 共 {total} 篇 · 双击标题可打开，拖到左侧分类可归类"
         )
+        # The tree column's chip states how many documents the scope actually holds - it is the
+        # number the user is looking for when they wonder "did my filter do anything?".
+        self._render_scope_chip()
         if self._documents:
             self.browse_view.setCurrentItem(self.browse_view.topLevelItem(0))
+        # A fresh (or emptied) database answers with no rows at all: that, and not the search
+        # results, is what the first-run panel is for. The guard keeps this one comparison per
+        # browse reply instead of a show/hide on every refresh.
+        if self._browse_total == 0:
+            self._render_empty_state()
 
     def _show_browsed_document(self, current: QTreeWidgetItem | None, _previous=None) -> None:
         if current is None:
@@ -269,6 +283,12 @@ class BrowseMixin:
         self.search_input.selectAll()
 
     def _clear_search(self) -> None:
+        # Esc leaves fullscreen before it does anything else: that is the convention every desktop
+        # app follows, and a search box that also has to be the fullscreen escape would be surprising
+        # in the other direction.
+        if self.isFullScreen():
+            self._toggle_fullscreen()
+            return
         if self.search_input.text():
             self.search_input.clear()
         else:
