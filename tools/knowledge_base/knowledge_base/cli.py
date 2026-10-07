@@ -286,6 +286,55 @@ def selftest(
             recent = call("recent_documents", limit=5)
             report["recent"] = [item["id"] for item in recent.get("documents") or []]
 
+        # A/B layers inside the frozen build: extract facets, then round-trip one task through
+        # the file inbox exactly as an agent (or a person) would.
+        import json
+        import shutil
+
+        analysis = call("analyze", limit=24, use_agent=False)
+        report["analyze"] = {
+            "chunks": analysis.get("chunks"),
+            "facets": analysis.get("facets"),
+            "keywords": analysis.get("keywords"),
+        }
+        facets = call("list_facets")
+        report["facet_dimensions"] = {
+            item["dimension"]: item["documents"] for item in facets.get("dimensions") or []
+        }
+
+        queue = Path(sys.argv[0]).resolve().parent / "selftest-agent-queue"
+        shutil.rmtree(queue, ignore_errors=True)
+        call("set_agent_queue", path=str(queue))
+        export = call("export_agent_tasks", batch=50)
+        tasks = export.get("tasks") or []
+        if tasks:
+            task = Path(tasks[0]["folder"])
+            document_ids = tasks[0]["documents"]
+            Path(tasks[0]["output"]).write_text(
+                json.dumps(
+                    {
+                        "documents": [
+                            {
+                                "id": document_ids[0],
+                                "summary": "预置自检摘要",
+                                "tags": ["自检", "收件箱"],
+                                "labels": [],
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            collected = call("collect_agent_results")
+            report["inbox"] = {
+                "tasks": len(tasks),
+                "archived": collected.get("tasks"),
+                "facets": collected.get("facets"),
+                "moved": not task.exists(),
+            }
+        shutil.rmtree(queue, ignore_errors=True)
+
         # Rendering depends on pygments for code colours; a packaged build must carry it.
         from knowledge_base.render import markdown_to_html
 
@@ -329,6 +378,8 @@ def selftest(
             and bool(report.get("idempotent", True))
             and all((report.get("render") or {}).values())
             and int((report.get("browse") or {}).get("documents") or 0) > 0
+            and int((report.get("analyze") or {}).get("facets") or 0) > 0
+            and bool((report.get("inbox") or {}).get("moved"))
             and bool(report.get("recent"))
             and any(entry["count"] for entry in hits.values())  # type: ignore[union-attr]
         )
