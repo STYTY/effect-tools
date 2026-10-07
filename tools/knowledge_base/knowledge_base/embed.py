@@ -11,6 +11,12 @@ Rules this module follows
   hf-mirror.com endpoint. Once the model is cached the tool works fully offline.
 * fastembed is optional. When it (or the model) is unavailable the caller falls back to
   full-text search; ingestion keeps working.
+
+One ordering rule, learned twice the hard way: the ``HF_*`` environment must be set before
+huggingface_hub is imported *and* before an :class:`Embedder` is constructed. Both halves are
+spelled out where they happen - :meth:`Embedder._configure_hub_environment` and
+:func:`resolve_endpoint` - because getting either of them wrong looks like "the mirror does not
+work", not like an ordering bug.
 """
 
 from __future__ import annotations
@@ -127,6 +133,16 @@ def default_cache_dir() -> Path:
     return Path.home() / ".effect-tools" / "models"
 
 
+def resolve_endpoint(explicit: str | None = None) -> str:
+    """The Hugging Face endpoint to use: explicit, then ``HF_ENDPOINT``, then the mirror.
+
+    This is read when an :class:`Embedder` is built, which is the *second* half of the ordering
+    rule documented on :meth:`Embedder._configure_hub_environment`: changing ``HF_ENDPOINT`` after
+    an embedder exists no longer affects that embedder.
+    """
+    return explicit or os.environ.get("HF_ENDPOINT") or MIRROR_ENDPOINT
+
+
 class Embedder:
     """Lazily loaded local embedder with graceful degradation."""
 
@@ -143,7 +159,7 @@ class Embedder:
         self.dim = spec.dim if spec else 0
         self.license = spec.license if spec else "unknown"
         self.cache_dir = Path(cache_dir) if cache_dir else default_cache_dir()
-        self.endpoint = endpoint or os.environ.get("HF_ENDPOINT") or MIRROR_ENDPOINT
+        self.endpoint = resolve_endpoint(endpoint)
         self.allow_download = allow_download
         self.available = True
         self.reason = ""
@@ -231,8 +247,23 @@ class Embedder:
     def is_cached(self) -> bool:
         return self.cache_is_usable()
 
-    def _prepare_environment(self) -> None:
-        """Point huggingface_hub at a reachable endpoint before it is imported."""
+    def _configure_hub_environment(self) -> None:
+        """Set the environment huggingface_hub reads **before** it is imported.
+
+        Order matters twice here, and both mistakes have already shipped once:
+
+        * ``huggingface_hub`` freezes its endpoint into a module constant at import time, so
+          writing ``HF_ENDPOINT`` after the first ``import fastembed`` is cosmetic - measured on
+          huggingface_hub 1.33.0, the constant stayed at ``https://huggingface.co``. That is why
+          this runs as the first statement of :meth:`_ensure_model_locked`, ahead of
+          ``from fastembed import TextEmbedding``;
+        * the other half of the rule is on :func:`resolve_endpoint`: ``HF_ENDPOINT`` is read when an
+          embedder is *constructed*, so setting it afterwards changes the hub's default but not the
+          endpoint an existing embedder asks for.
+
+        ``setdefault`` is deliberate: an endpoint or flag the user (or ``model_store``, which sets
+        its own flags at import time) already provided must win.
+        """
         os.environ.setdefault("HF_ENDPOINT", self.endpoint)
         # Windows without Developer Mode cannot use HF's symlinked cache; the warning is noise.
         os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
@@ -248,7 +279,7 @@ class Embedder:
             return self._ensure_model_locked()
 
     def _ensure_model_locked(self) -> bool:
-        self._prepare_environment()
+        self._configure_hub_environment()
 
         try:
             from fastembed import TextEmbedding

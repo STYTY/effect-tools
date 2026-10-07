@@ -18,7 +18,14 @@ Name "${APPNAME}"
 InstallDir "$PROGRAMFILES64\effect-tools"
 InstallDirRegKey HKLM "Software\${PUBLISHER}\${APPNAME}" "InstallDir"
 RequestExecutionLevel admin
-SetCompressor /SOLID lzma
+; LZMA solid compression is what makes the shipping installer small, and what makes it slow: on
+; a 564 MB payload it costs about 95 seconds. Iterating on the UI does not need that, so a
+; /DFAST build swaps in zlib and finishes in a fraction of the time. Shipping builds keep LZMA.
+!ifdef FAST
+  SetCompressor zlib
+!else
+  SetCompressor /SOLID lzma
+!endif
 
 !include "MUI2.nsh"
 

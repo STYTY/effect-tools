@@ -20,7 +20,7 @@ import hashlib
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable
 
 from knowledge_base.chunker import ParsedDocument, parse_document
 from knowledge_base.store import Database, DocumentRow

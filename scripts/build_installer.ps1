@@ -1,6 +1,9 @@
 param(
     [string]$MakeNsisPath = "",
     [switch]$BundleModel,
+    # Iteration build: zlib instead of LZMA solid compression (about 95 s -> a few seconds on the
+    # 564 MB payload). Do not ship the result - it is markedly larger.
+    [switch]$Fast,
     [string]$ModelCache = "$env:LOCALAPPDATA\effect-tools\models",
     [string]$ModelRepo = "models--Qdrant--bge-small-zh-v1.5"
 )
@@ -78,6 +81,7 @@ Push-Location $installerDirectory
 try {
     $arguments = @("/DAPPVERSION=$($versionMatch.Groups[1].Value)")
     if ($BundleModel) { $arguments += "/DBUNDLEMODEL" }
+    if ($Fast) { $arguments += "/DFAST" }
     $arguments += $definition
     & $MakeNsisPath @arguments
     if ($LASTEXITCODE -ne 0) {
@@ -92,3 +96,6 @@ if (-not (Test-Path $output)) {
 }
 
 Write-Host ("Built {0} ({1:N2} MB)" -f $output, ((Get-Item $output).Length / 1MB))
+if ($Fast) {
+    Write-Host "NOTE: -Fast uses zlib compression. This artefact is for testing only; rebuild without -Fast before shipping."
+}

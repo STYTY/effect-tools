@@ -26,7 +26,7 @@ from typing import Iterable, Sequence
 
 from knowledge_base.textutil import to_grams
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(
@@ -162,6 +162,35 @@ CREATE TABLE IF NOT EXISTS classifier_heads(
   payload TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+-- v4: review-gated content. A locked chunk records the *approved* content hash, so an
+-- incremental update can tell "identical" from "would overwrite what the user already reviewed"
+-- and turn the latter into a proposal instead of writing it.
+CREATE TABLE IF NOT EXISTS content_locks(
+  chunk_id INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+  document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  content_sha256 TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'review',
+  note TEXT,
+  locked_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_locks_document ON content_locks(document_id);
+CREATE TABLE IF NOT EXISTS change_proposals(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  chunk_id INTEGER REFERENCES chunks(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'agent',
+  title TEXT,
+  previous_text TEXT,
+  proposed_text TEXT NOT NULL,
+  proposed_sha256 TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at TEXT NOT NULL,
+  reviewed_at TEXT,
+  UNIQUE(chunk_id, proposed_sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_proposals_status ON change_proposals(status, created_at);
 """
 
 
@@ -1227,6 +1256,15 @@ class Database:
         for row in rows:
             grouped.setdefault(int(row["collection_id"]), []).append(str(row["text"]))
         return grouped
+
+    def agent_labels_for_document(self, doc_id: int) -> list[tuple[str, float]]:
+        """Classification the agent proposed for a document: ``[(label, score)]``."""
+        rows = self.query(
+            "SELECT dimension, score FROM chunk_facets "
+            "WHERE doc_id = ? AND dimension LIKE 'label:%' ORDER BY score DESC",
+            (int(doc_id),),
+        )
+        return [(str(row["dimension"])[6:], float(row["score"])) for row in rows]
 
     def seed_counts(self) -> dict[int, int]:
         rows = self.query("SELECT collection_id, COUNT(*) AS total FROM collection_seeds GROUP BY collection_id")
