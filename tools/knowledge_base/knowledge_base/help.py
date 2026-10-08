@@ -409,6 +409,57 @@ agent 要做的只有一件事：**在 `out\\result.json` 写出一个 JSON**。
 """,
     ),
     (
+        "安装、提权与「发布者未知」",
+        """
+安装包在别人机器上会遇到两个和程序本身无关的问题，这里讲清楚，省得当成缺陷排查。
+
+### 为什么一定会弹 UAC
+
+安装包要写 `C:\\Program Files` 和注册表 HKLM，所以清单里声明了 `RequestExecutionLevel admin`。
+**双击就弹管理员授权是设计如此**；没有它反而会在解压阶段以「拒绝访问」失败。
+
+### 「发布者未知」/ SmartScreen 只能靠签名
+
+看到「Windows 已保护你的电脑」或发布者显示为**未知**，原因是**文件没有 Authenticode 签名**：
+这不是打包参数能改的，也不是安装脚本的问题。签名需要**代码签名证书**，必须向受信任的 CA
+实名申请（付费），程序无法自己生成。
+
+拿到证书后这样接入（证书不要放进仓库）：
+
+```powershell
+# 方式一：.pfx 文件
+.\\scripts\\sign_artefacts.ps1 -PfxPath C:\\secrets\\codesign.pfx -PfxPassword <密码>
+
+# 方式二：证书存储里的指纹（命令行不带密码）
+.\\scripts\\sign_artefacts.ps1 -Thumbprint 0123456789ABCDEF...
+
+# 让安装包构建顺便签名
+powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\build_installer.ps1 -Sign
+```
+
+| 环境变量 | 作用 |
+|---|---|
+| `ET_SIGN_PFX` | `.pfx` 路径；设了它构建时会自动签名，不必加开关 |
+| `ET_SIGN_PFX_PASSWORD` | 上面那个 `.pfx` 的密码 |
+| `ET_SIGN_THUMBPRINT` | 证书指纹（从 Windows 证书存储选） |
+| `ET_SIGN_TIMESTAMP` | 时间戳服务器，默认 `http://timestamp.digicert.com` |
+
+签名用 SHA-256 + RFC 3161 时间戳，**证书过期后签名依然有效**；签完会逐个用
+`Get-AuthenticodeSignature` 复核。没配证书时脚本说明缺什么并正常退出；加 `-Require`（或安装包
+构建的 `-RequireSign`）则直接报错，**避免发布时忘了签名却没人发现**。
+
+> 签名解决的是「发布者是谁」，**SmartScreen 信誉是另一回事**：签名后信誉逐步积累，
+> 想立刻消除警告需要 EV 证书，这不是脚本能替代的。
+
+### 安装后自查三件事
+
+1. 右键安装包 → 属性 → 数字签名：有签名才算签成功；
+2. 属性 → 详细信息：应显示产品名与公司名（未签名也有，版本资源是嵌进去的）；
+3. 安装目录：根目录只有 `effect-tools.exe`，三个子工具各在 `tools\\` 下自己的目录里 ——
+   **不要手工移动**，启动器按这个结构查找。
+""",
+    ),
+    (
         "数据放在哪、怎么备份",
         """
 | 内容 | 位置 |

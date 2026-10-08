@@ -44,18 +44,35 @@ class ReviewMixin:
     # ---------------------------------------------------------------- preview locks
 
     def _toggle_chunk_lock(self) -> None:
-        """Lock (or unlock) the chunk the backend named for the open document.
+        """Lock what the reader selected, or - with nothing selected - the chunk the backend named.
 
-        One chunk at a time on purpose: the lock means "I have read and approved *this* text", so
-        it has to point at a chunk the user is actually looking at. ``list_locks`` supplies both
-        the id and which way the toggle should go, and it reports the next unlocked chunk after
-        each change - so repeated clicks walk through the document.
+        Two ways in, because both are natural:
+
+        * **With a selection**, the selection decides which chunk is locked. This is the fix for the
+          old behaviour, where the button always acted on whatever chunk the pane happened to be
+          showing, so a reviewer who had highlighted a paragraph could lock a different one and
+          never notice. ``lock_at`` also records the selected text as the note, and reports whether
+          the selection was the whole chunk or only part of it.
+        * **With nothing selected**, the walk continues: ``list_locks`` supplies the next unlocked
+          chunk and the direction, so repeated clicks review the document one chunk at a time.
+
+        Unlocking only ever happens through the second path - unlocking "the text I selected" would
+        be ambiguous, since a selection can straddle two chunks.
         """
+        document = self._current_document or {}
+        document_id = int(document.get("id") or 0)
+        selection = self._preview_selection()
+        if selection and not getattr(self, "_lock_target_locked", False):
+            if not document_id:
+                self.statusBar().showMessage("请先打开一篇文档。", 5000)
+                return
+            self._submit("lock_at", "lock_at", document_id=document_id, text=selection)
+            return
+
         chunk_id = getattr(self, "_lock_target_chunk_id", None)
         if not chunk_id:
             self.statusBar().showMessage("请先打开一篇文档。", 5000)
             return
-        document = self._current_document or {}
         if getattr(self, "_lock_target_locked", False):
             self._submit("unlock_chunk", "unlock_chunk", chunk_id=int(chunk_id))
         else:
@@ -63,8 +80,48 @@ class ReviewMixin:
                 "lock_chunk",
                 "lock_chunk",
                 chunk_id=int(chunk_id),
-                document_id=int(document.get("id") or 0),
+                document_id=document_id,
             )
+
+    def _preview_selection(self) -> str:
+        """The text the reader highlighted in the reading pane, stripped.
+
+        Returns ``""`` when nothing is selected, and also in source view - the Markdown source is
+        not what the chunk bodies hold, so matching a selection from there would be a guess.
+        """
+        if not getattr(self, "_rendered_view", True):
+            return ""
+        preview = getattr(self, "preview", None)
+        if preview is None:
+            return ""
+        cursor = preview.textCursor()
+        if cursor is None or not cursor.hasSelection():
+            return ""
+        return str(cursor.selectedText()).replace("\u2029", "\n").strip()
+
+    def _finish_lock_at(self, _purpose: str, _rid: int, data: object) -> None:
+        """Report what the selection locked, including when it widened to a whole chunk."""
+        payload = data if isinstance(data, dict) else {}
+        if not payload.get("ok"):
+            self.statusBar().showMessage(str(payload.get("reason") or "锁定失败"), 8000)
+            return
+        heading = str(payload.get("heading_path") or "").strip()
+        where = f"（{heading}）" if heading else ""
+        if payload.get("exact"):
+            message = f"已锁定所选内容{where}，之后的改动会变成变更提案。"
+        else:
+            # The lock covers the whole chunk because that is the unit the sync gate compares, so
+            # say so instead of letting the reader believe only their fragment is protected.
+            message = (
+                f"已锁定包含所选内容的整个文本块{where}；"
+                "锁定以文本块为单位，所选文字已记录为本次检阅内容。"
+            )
+        self.statusBar().showMessage(message, 10000)
+        # Refresh the lock state so the button and the label describe what just happened; the
+        # selection is still in place, so the button label is set again from the fresh reply.
+        document = self._current_document or {}
+        if document.get("id"):
+            self._submit("list_locks", "list_locks", document_id=int(document["id"]))
 
     # ------------------------------------------------------------ change proposals
 

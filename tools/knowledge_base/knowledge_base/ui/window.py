@@ -770,6 +770,7 @@ class KnowledgeBaseWindow(
             "model_status": self._finish_model_status,
             "read_file": self._finish_read_file,
             "list_locks": self._finish_document_locks,
+            "lock_at": self._finish_lock_at,
             "analyze": self._finish_analyze,
             "suggestions": self._finish_suggestions,
             "list_suggestions": self._finish_suggestions,
@@ -867,14 +868,42 @@ class KnowledgeBaseWindow(
     def _finish_document_locks(self, _purpose: str, _rid: int, data: object) -> None:
         payload = data if isinstance(data, dict) else {}
         count = int(payload.get("count") or 0)
+        details = payload.get("details") or []
         if count:
             self.lock_label.setText(f"🔒 已锁定 · 已检阅 {count} 处")
+            # The label is what tells the reader which parts are approved; without the detail it
+            # is only a number, which is exactly what made the feature feel invisible.
+            self.lock_label.setToolTip(self._lock_details_tooltip(details))
+        else:
+            self.lock_label.setToolTip("")
         self.lock_label.setVisible(bool(count))
         # State for the preview pane's lock button: which chunk it acts on, and which way.
         self._lock_target_chunk_id = payload.get("target_chunk_id")
         self._lock_target_locked = bool(payload.get("target_locked"))
         self.lock_button.setEnabled(bool(self._lock_target_chunk_id))
         self.lock_button.setText("取消锁定" if self._lock_target_locked else "锁定检阅")
+
+    @staticmethod
+    def _lock_details_tooltip(details: list) -> str:
+        """The reviewed chunks, one line each: heading, excerpt and when it was approved.
+
+        A tooltip rather than a new panel because it answers a question the reader asks *while*
+        reading ("is this paragraph already approved?"), which is exactly where the pointer is.
+        """
+        if not details:
+            return ""
+        lines = ["已检阅的内容（按正文顺序）："]
+        for entry in details[:20]:
+            heading = str(entry.get("heading_path") or "").strip()
+            excerpt = str(entry.get("excerpt") or "").strip()
+            when = str(entry.get("locked_at") or "").replace("T", " ")[:16]
+            who = str(entry.get("source_label") or "")
+            prefix = f"· {heading}： " if heading else "· "
+            suffix = f"（{when} {who}）" if when or who else ""
+            lines.append(f"{prefix}{excerpt}{suffix}")
+        if len(details) > 20:
+            lines.append(f"…还有 {len(details) - 20} 处")
+        return "\n".join(lines)
 
     def _finish_analyze(self, _purpose: str, _rid: int, data: object) -> None:
         payload = data if isinstance(data, dict) else {}
