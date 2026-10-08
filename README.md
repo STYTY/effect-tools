@@ -213,6 +213,8 @@ The parts of a release that are not derived from the commit are cached, so a re-
 
 The PyInstaller payload is deliberately **not** cached: a release is built with `-Clean` so the runner never reuses stale work, and the four PyInstaller runs are the measured bulk of the job (about 190 s of a ~11 min build). The model cache key carries a manual `-v1` suffix because a cache hit and a correct download are indistinguishable — bump it to force the weights to be fetched again.
 
+Releases are serialised per commit: `concurrency` on the release workflow is keyed by the validated sha with `cancel-in-progress: true`, so a second `workflow_run` for the same commit (this repository can emit two pushes for one sha) is cancelled instead of racing the first one — measured on `a78a01e`, where the duplicate died with `HTTP 403: Resource not accessible by integration` from the release API mid-build. `gh release create` additionally retries and treats an existing tag as success, so a race or a transient API failure cannot redden a release whose installers already exist.
+
 For the EROFS parser, `fsck.erofs.exe` and the Cygwin DLLs are expected in `tools/erofs_parser/bin` (downloaded there by CI) or next to `erofs-parser.exe`. The tool runs `fsck.erofs --extract=<output_dir> <image.img>`; when you pick an IMG, the output folder defaults to a sibling named after the image stem plus `_output` (`system.img` → `system_output`). Development notes for that tool are in [tools/erofs_parser/README.md](tools/erofs_parser/README.md).
 
 ## Known limitations
