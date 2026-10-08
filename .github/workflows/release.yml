@@ -46,6 +46,10 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
+      # cache: pip reuses the runner's wheel cache (the ~285 MB PySide6/onnxruntime wheel set),
+      # which is what makes "Install dependencies" a ~70 s unpack rather than a ~300 MB download.
+      # The caches that survive here are the ones that are not derived from the commit: the wheel
+      # cache, the EROFS runtime below, and the embedding model.
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -63,6 +67,15 @@ jobs:
           python -m pip install -r requirements.txt
           python -m pip install -e .
 
+      # The EROFS runtime is a pinned release asset of another repository: it changes only when
+      # someone edits that pin, so caching it on the tag keeps every run after the first from
+      # depending on a third-party release download.
+      - name: Cache EROFS runtime
+        uses: actions/cache@v4
+        with:
+          path: tools/erofs_parser/bin
+          key: erofs-runtime-1.4-dirty-v1-${{ runner.os }}
+
       - name: Download EROFS runtime
         shell: pwsh
         env:
@@ -71,12 +84,23 @@ jobs:
         run: |
           $bin = "tools/erofs_parser/bin"
           $asset = "erofs-utils_affggh_cygwin64_withlzma_dynamic.zip"
-          New-Item -ItemType Directory -Force -Path $bin | Out-Null
-          gh release download 1.4-dirty `
-            --pattern $asset `
-            --dir $bin
-          Expand-Archive -LiteralPath "$bin/$asset" -DestinationPath $bin
-          Remove-Item -LiteralPath "$bin/$asset"
+          # A restored cache is only trusted when the archive's own payload is present (the layout
+          # inside the zip is not contractual), otherwise it is treated as a miss.
+          $restored = Test-Path $bin -PathType Container
+          if ($restored) {
+            $restored = @(Get-ChildItem $bin -Recurse -File -Include 'fsck.erofs', 'fsck.erofs.exe').Count -gt 0
+          }
+          if ($restored) {
+            Write-Output "EROFS runtime restored from cache"
+          } else {
+            New-Item -ItemType Directory -Force -Path $bin | Out-Null
+            gh release download 1.4-dirty `
+              --pattern $asset `
+              --dir $bin
+            Expand-Archive -LiteralPath "$bin/$asset" -DestinationPath $bin
+            Remove-Item -LiteralPath "$bin/$asset"
+          }
+          Get-ChildItem $bin -Recurse -File | Select-Object Name, Length | Format-Table -AutoSize | Out-String
 
       - name: Validate
         run: python scripts/validate.py
@@ -96,6 +120,16 @@ jobs:
         shell: pwsh
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_installer.ps1
 
+      # The embedding model is ~91 MB of ONNX weights that only change when the model id below
+      # changes, so it is cached rather than re-fetched from hf-mirror.com on every release. The
+      # key is manual on purpose: bump the trailing -v1 if the weights ever have to be refreshed,
+      # because a cache hit is otherwise indistinguishable from a correct download.
+      - name: Cache embedding model
+        uses: actions/cache@v4
+        with:
+          path: model-cache
+          key: bge-small-zh-v1.5-v1-${{ runner.os }}
+
       # Non-fatal on purpose: without the model the slim installer is still shippable. The failure
       # is recorded (reason -> step output) and turned into a red job at the end (see "Fail loudly").
       - name: Download embedding model for the preset-model installer
@@ -107,9 +141,11 @@ jobs:
           New-Item -ItemType Directory -Force -Path $cache | Out-Null
           $started = Get-Date
           # The project's own downloader: hf-mirror.com by default, chunked ranged requests with
-          # resume, and it refuses to call a partial file complete. PYTHONPATH rather than a
-          # sys.path poke so the script stays a single -c/subprocess target. A single-quoted
-          # here-string keeps PowerShell out of the Python source ($ and quotes included).
+          # resume, and it refuses to call a partial file complete. A restored cache is reused
+          # file by file (see _fetch_resumable), so this is a few seconds on a hit and a real
+          # download on a miss. PYTHONPATH rather than a sys.path poke so the script stays a
+          # single -c/subprocess target. A single-quoted here-string keeps PowerShell out of the
+          # Python source ($ and quotes included).
           $env:PYTHONPATH = (Join-Path (Get-Location) "tools\knowledge_base")
           $code = @'
           import sys

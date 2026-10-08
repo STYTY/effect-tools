@@ -203,6 +203,16 @@ The suite is headless and currently reports 220 passed.
 
 `.github/workflows/release.yml` (`Build and Release`) runs when `Main Branch CI` completes successfully for a push to `main`, or on manual dispatch — **not on every push**. It checks out the validated commit, installs the same pinned environment, builds the portable payload with `-Clean -SkipVerify`, installs NSIS, builds the slim installer, downloads the embedding model through the project's own downloader, and builds the preset-model installer. Both installers are published to the GitHub release (tag `main-<run number>-<short sha>`) together with a `.sha256` for each, and uploaded as workflow artifacts. The model download step is `continue-on-error` so a flaky network cannot cost the slim installer, but a final step fails the job loudly if the preset-model installer is missing.
 
+The parts of a release that are not derived from the commit are cached, so a re-run does not pay for them again:
+
+| cache | key | what it saves |
+| --- | --- | --- |
+| pip wheels (`cache: pip` on `setup-python`) | `requirements.txt` hash | the ~285 MB PySide6/onnxruntime wheel set is reused instead of downloaded |
+| EROFS runtime (`tools/erofs_parser/bin`) | pinned release `1.4-dirty` | the third-party release download on every run |
+| embedding model (`model-cache`) | `bge-small-zh-v1.5-v1` | the ~91 MB ONNX download; the downloader skips files whose size already matches the remote |
+
+The PyInstaller payload is deliberately **not** cached: a release is built with `-Clean` so the runner never reuses stale work, and the four PyInstaller runs are the measured bulk of the job (about 190 s of a ~11 min build). The model cache key carries a manual `-v1` suffix because a cache hit and a correct download are indistinguishable — bump it to force the weights to be fetched again.
+
 For the EROFS parser, `fsck.erofs.exe` and the Cygwin DLLs are expected in `tools/erofs_parser/bin` (downloaded there by CI) or next to `erofs-parser.exe`. The tool runs `fsck.erofs --extract=<output_dir> <image.img>`; when you pick an IMG, the output folder defaults to a sibling named after the image stem plus `_output` (`system.img` → `system_output`). Development notes for that tool are in [tools/erofs_parser/README.md](tools/erofs_parser/README.md).
 
 ## Known limitations

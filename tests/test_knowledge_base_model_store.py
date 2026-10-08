@@ -209,6 +209,50 @@ def test_chunked_download_writes_then_renames(tmp_path: Path) -> None:
     assert len(session.requests) > 1, "the transfer should be chunked"
 
 
+def test_a_complete_cached_file_is_not_re_downloaded(tmp_path: Path) -> None:
+    """A restored CI cache must be reused, not silently re-fetched from the network."""
+    payload = bytes(range(256)) * 40
+    target = tmp_path / "model.onnx"
+    target.write_bytes(payload)
+    session = _FakeSession(payload)
+
+    model_store._fetch_resumable(
+        session,
+        "http://example/model.onnx",
+        target,
+        "model.onnx",
+        lambda *_args: None,
+        threading.Event(),
+        "test",
+        chunk_size=1024,
+    )
+
+    assert session.requests == [], "a complete file must not trigger a transfer"
+    assert target.read_bytes() == payload
+
+
+def test_an_oversized_cached_file_is_still_re_fetched(tmp_path: Path) -> None:
+    """Only an exact size match proves completeness; anything else is rebuilt."""
+    payload = bytes(range(256)) * 40
+    target = tmp_path / "model.onnx"
+    target.write_bytes(payload + b"trailing garbage")
+    session = _FakeSession(payload)
+
+    model_store._fetch_resumable(
+        session,
+        "http://example/model.onnx",
+        target,
+        "model.onnx",
+        lambda *_args: None,
+        threading.Event(),
+        "test",
+        chunk_size=1024,
+    )
+
+    assert session.requests, "a wrong-sized file must be fetched again"
+    assert target.read_bytes() == payload
+
+
 def test_chunked_download_resumes_from_the_partial_file(tmp_path: Path) -> None:
     payload = bytes(range(256)) * 40
     part = tmp_path / "model.onnx.part"

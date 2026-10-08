@@ -270,6 +270,14 @@ def _fetch_resumable(
     import time
 
     size = _remote_size(session, url)
+    # A complete file from an earlier download (or a restored cache) is the whole point of keeping
+    # the cache around, so stop here instead of re-fetching it. The size has to be known and match
+    # exactly: an unknown size cannot prove completeness, and a partly written file is rebuilt the
+    # usual way below. Without this the CI release re-downloaded all ~91 MB of a model that the
+    # restored cache had just put on disk.
+    if size and target.exists() and target.stat().st_size == size:
+        progress(size, size, f"{label} · {name}（已缓存）")
+        return
     # Bytes land in "<name>.part" and are only renamed once the file is complete: a half-written
     # "model_optimized.onnx" would satisfy is_cached() and then fail to load.
     part = target.with_name(target.name + ".part")
