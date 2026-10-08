@@ -67,12 +67,12 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: affggh/erofs-utils-cygwin
         run: |
           $bin = "tools/erofs_parser/bin"
           $asset = "erofs-utils_affggh_cygwin64_withlzma_dynamic.zip"
           New-Item -ItemType Directory -Force -Path $bin | Out-Null
           gh release download 1.4-dirty `
-            --repo affggh/erofs-utils-cygwin `
             --pattern $asset `
             --dir $bin
           Expand-Archive -LiteralPath "$bin/$asset" -DestinationPath $bin
@@ -193,6 +193,11 @@ jobs:
 
       - name: Prepare release metadata
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # gh infers the repository from the git remote, which is absent when a step is run
+          # outside a checkout (including the local harness that reproduces this step).
+          GH_REPO: ${{ github.repository }}
         run: |
           $sha = "${{ github.event.workflow_run.head_sha || github.sha }}"
           $shortSha = $sha.Substring(0, 7)
@@ -205,8 +210,19 @@ jobs:
           }
           # gh release create cannot overwrite an existing tag. An empty RELEASE_EXISTS means the
           # release has to be created; a non-empty value means a re-run and only the assets change.
+          #
+          # Do NOT probe with "gh release view $tag": a missing release makes it exit non-zero and
+          # write "release not found" to stderr, and pwsh 7.4+ turns a native command's stderr into
+          # a terminating error when $ErrorActionPreference is 'Stop' (which every GitHub Actions
+          # pwsh step sets). The "if" therefore died before it was ever evaluated - a silent exit 1
+          # with no step output, on the first run of any new tag. "gh release list" is the safe
+          # primitive: it exits 0 even when nothing matches and never writes to stderr.
           "RELEASE_EXISTS=" | Out-File -FilePath $env:GITHUB_ENV -Append
-          if (gh release view $tag 2>$null) {
+          $releases = gh release list --limit 100 --json tagName --jq '.[].tagName' 2>$null | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release list failed with exit code $LASTEXITCODE"
+          }
+          if (($releases -split "`r?`n") -contains $tag) {
             "RELEASE_EXISTS=1" | Out-File -FilePath $env:GITHUB_ENV -Append
           }
           "RELEASE_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append
@@ -217,11 +233,13 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release create $env:RELEASE_TAG `
             --target $env:RELEASE_SHA `
             --title "effect-tools $env:RELEASE_TAG" `
             --notes-file release-notes.md
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
 
       # Asset names on the release are the build names: effect-tools-setup.exe and
       # effect-tools-setup-with-model.exe. --clobber makes a re-run of the same tag idempotent.
@@ -229,6 +247,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           $assets = @()
           foreach ($path in (Get-Content installer-files.txt)) {
@@ -236,7 +255,9 @@ jobs:
             $assets += "$path.sha256"
           }
           gh release upload $env:RELEASE_TAG @assets --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
           gh release view $env:RELEASE_TAG --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0) { Write-Output "::warning::could not list release assets (gh exit $LASTEXITCODE)" }
 
       # A release that quietly ships only one installer is worse than a red job, so this runs last
       # and fails the run with the reason.
