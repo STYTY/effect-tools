@@ -53,6 +53,8 @@ half of the pass. Whatever went wrong is reported in the ``last_error`` field of
 
 from __future__ import annotations
 
+import json
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -83,6 +85,24 @@ DEFAULT_ENABLED = True
 
 META_ENABLED = "watch_enabled"
 META_INTERVAL = "watch_interval"
+#: The "drop a file here and it gets indexed" folder, stored as one JSON row so the folder, the
+#: extension list and the archive switch travel together through the settings dialog.
+META_INGEST = "watch_ingest"
+
+#: Default watch extensions. Markdown is ingested as-is; text and JSON are wrapped into a Markdown
+#: document (see :func:`convert_to_markdown`) because the chunker only understands Markdown.
+INGEST_EXTENSIONS: tuple[str, ...] = (".md", ".markdown", ".txt", ".json")
+
+#: Subfolders of the watch folder. Keeping user drops, generated Markdown and archived originals
+#: apart is what makes a second pass idempotent: the generated tree is a fixpoint of the converter,
+#: and a moved original cannot be picked up twice.
+INGEST_INBOX = "inbox"
+INGEST_DOCUMENTS = "documents"
+INGEST_PROCESSED = "processed"
+
+#: Extensions whose contents get fenced so Markdown (and the chunker) cannot mistake braces or
+#: pipes inside them for structure.
+INGEST_FENCED = {".json"}
 
 #: The exact keys :meth:`Watcher.status` (and therefore ``scan_once``) answers with. This is the
 #: contract with the front end, not a convenience: the window reads ``enabled``, ``interval``,
@@ -102,6 +122,13 @@ STATUS_KEYS: tuple[str, ...] = (
     "skipped_recent",
     "seconds",
     "last_error",
+    # watch-folder (投递文件夹) settings and the last pass's counters for it
+    "ingest_folder",
+    "ingest_extensions",
+    "ingest_archive",
+    "ingested",
+    "ingest_archived",
+    "ingest_errors",
 )
 
 
@@ -185,6 +212,109 @@ def write_settings(
     return read_settings(db, default_interval)
 
 
+def read_ingest_settings(db) -> dict:
+    """``{folder, extensions, archive}`` from the ``meta`` table.
+
+    A damaged or hand-edited row degrades to "no folder configured" rather than raising, because
+    this is read on every scan pass.
+    """
+    fallback = {"folder": "", "extensions": list(INGEST_EXTENSIONS), "archive": True}
+    raw = db.get_meta(META_INGEST)
+    if not raw:
+        return fallback
+    try:
+        stored = json.loads(raw)
+    except (TypeError, ValueError):
+        return fallback
+    if not isinstance(stored, dict):
+        return fallback
+
+    extensions: list[str] = []
+    for item in stored.get("extensions") or []:
+        text = str(item).strip().lower()
+        if not text:
+            continue
+        if not text.startswith("."):
+            text = "." + text
+        if text not in extensions:
+            extensions.append(text)
+    folder = str(stored.get("folder") or "").strip()
+    return {
+        "folder": folder,
+        "extensions": extensions or list(INGEST_EXTENSIONS),
+        "archive": bool(stored.get("archive", True)),
+    }
+
+
+def write_ingest_settings(
+    db,
+    *,
+    folder: object = None,
+    extensions: object = None,
+    archive: object = None,
+) -> dict:
+    """Persist whichever key was given (``None`` leaves it alone) and return the whole settings."""
+    current = read_ingest_settings(db)
+    if folder is not None:
+        current["folder"] = str(folder).strip()
+    if extensions is not None:
+        if isinstance(extensions, str):
+            candidates = re.split(r"[,\s;]+", extensions)
+        else:
+            candidates = list(extensions)  # type: ignore[arg-type]
+        cleaned: list[str] = []
+        for item in candidates:
+            text = str(item).strip().lower()
+            if not text:
+                continue
+            if not text.startswith("."):
+                text = "." + text
+            if text not in cleaned:
+                cleaned.append(text)
+        current["extensions"] = cleaned or list(INGEST_EXTENSIONS)
+    if archive is not None:
+        current["archive"] = _as_bool(archive, True)
+    db.set_meta(META_INGEST, json.dumps(current, ensure_ascii=False))
+    return current
+
+
+def ingest_paths(folder: Path) -> tuple[Path, Path, Path]:
+    """``(inbox, documents, processed)`` under the configured watch folder."""
+    root = Path(folder)
+    return root / INGEST_INBOX, root / INGEST_DOCUMENTS, root / INGEST_PROCESSED
+
+
+def convert_to_markdown(path: Path, text: str) -> str:
+    """Turn a dropped file into a standalone Markdown document.
+
+    Markdown is passed through so its own headings survive. Anything else gets a generated title
+    and, for fenced types, a fenced body: the chunker only understands Markdown, so ``.txt`` and
+    ``.json`` have to become a document rather than be indexed as raw bytes.
+    """
+    suffix = path.suffix.lower()
+    if suffix in sync_module.MARKDOWN_SUFFIXES:
+        body = text
+    elif suffix in INGEST_FENCED:
+        language = suffix.lstrip(".")
+        body = f"```{language}\n{text.rstrip()}\n```\n"
+    else:
+        body = text
+    if not body.strip():
+        body = "（空文件）\n"
+    title = path.stem.strip() or path.name
+    return f"# {title}\n\n> 来源：`{path.name}`（投递文件夹自动导入）\n\n{body.rstrip()}\n"
+
+
+def unique_path(directory: Path, stem: str, suffix: str) -> Path:
+    """A free path in ``directory``, so two drops with one name never overwrite each other."""
+    candidate = directory / f"{stem}{suffix}"
+    index = 2
+    while candidate.exists():
+        candidate = directory / f"{stem}-{index}{suffix}"
+        index += 1
+    return candidate
+
+
 class Watcher:
     """One polling scanner, bound to a :class:`~knowledge_base.service.BackendService`.
 
@@ -204,14 +334,21 @@ class Watcher:
         interval: int = DEFAULT_INTERVAL_SECONDS,
         absorb: bool = True,
         sync: bool = True,
+        ingest: bool = True,
     ) -> None:
         self.service = service
         self._default_interval = clamp_interval(interval)
         self._absorb_enabled = bool(absorb)
         self._sync_enabled = bool(sync)
+        #: The watch folder is optional (it only runs once a folder is configured), so this flag
+        #: exists for tests and for a caller that wants the queue half without it.
+        self._ingest_enabled = bool(ingest)
         self._scans = 0
         self._last_scan_at: str | None = None
         self._last_error = ""
+        #: Errors from the watch folder specifically, kept apart from the scan error so a bad drop
+        #: folder cannot be mistaken for a broken agent queue.
+        self._ingest_error = ""
         #: What the last pass did. These are per pass, not cumulative, because that is what the UI
         #: has to say (「上次扫描 … 吸收 2 篇 · 更新 1 篇」); ``scans`` is the cumulative counter.
         self._last: dict[str, object] = {
@@ -221,6 +358,9 @@ class Watcher:
             "added": 0,
             "updated": 0,
             "skipped_recent": 0,
+            "ingested": 0,
+            "ingest_archived": 0,
+            "ingest_errors": 0,
             "seconds": 0.0,
         }
 
@@ -233,6 +373,7 @@ class Watcher:
         *last* pass's counters, because that is what the status line has to say.
         """
         enabled, interval = read_settings(self.service.db, self._default_interval)
+        ingest = read_ingest_settings(self.service.db)
         return {
             "enabled": enabled,
             "interval": interval,
@@ -246,10 +387,24 @@ class Watcher:
             "skipped_recent": self._last["skipped_recent"],
             "seconds": self._last["seconds"],
             "last_error": self._last_error,
+            "ingest_folder": ingest["folder"],
+            "ingest_extensions": list(ingest["extensions"]),
+            "ingest_archive": ingest["archive"],
+            "ingested": self._last.get("ingested", 0),
+            "ingest_archived": self._last.get("ingest_archived", 0),
+            "ingest_errors": self._last.get("ingest_errors", 0),
         }
 
-    def configure(self, *, enabled: object = None, interval: object = None) -> dict:
-        """Persist a new ``enabled``/``interval`` (``None`` leaves one alone) and return the status.
+    def configure(
+        self,
+        *,
+        enabled: object = None,
+        interval: object = None,
+        ingest_folder: object = None,
+        ingest_extensions: object = None,
+        ingest_archive: object = None,
+    ) -> dict:
+        """Persist a new setting (``None`` leaves one alone) and return the status.
 
         This is what the ``set_watch`` operation calls. It does no work on its own: a scan is still
         decided by :meth:`scan_once`, so flipping the switch can never start an import in passing.
@@ -260,7 +415,103 @@ class Watcher:
             interval=interval,
             default_interval=self._default_interval,
         )
+        if ingest_folder is not None or ingest_extensions is not None or ingest_archive is not None:
+            write_ingest_settings(
+                self.service.db,
+                folder=ingest_folder,
+                extensions=ingest_extensions,
+                archive=ingest_archive,
+            )
         return self.status()
+
+    # --------------------------------------------------------------------- watch folder
+
+    def ingest_once(self, cancel=None) -> dict:
+        """Ingest everything dropped in the watch folder and return the counters for the pass.
+
+        Called from :meth:`scan_once` (so a dropped file is picked up by the normal timer) and
+        directly by the ``watch_ingest`` operation for the "digest now" button. Never raises: the
+        caller is either a timer callback or a job that reports its own errors.
+
+        The pipeline is drop → ``inbox/``, convert → ``documents/`` (a Markdown fixpoint, so a
+        second pass changes nothing), sync → the database, then optionally move the original to
+        ``processed/`` so it cannot be picked up again.
+        """
+        counters: dict[str, object] = {"ingested": 0, "ingest_archived": 0, "ingest_errors": 0}
+        settings = read_ingest_settings(self.service.db)
+        folder_text = settings["folder"]
+        if not folder_text:
+            return counters
+
+        root = Path(folder_text)
+        if not root.is_dir():
+            counters["ingest_errors"] = 1
+            self._ingest_error = f"投递文件夹不存在：{root}"
+            return counters
+
+        inbox, documents, processed = ingest_paths(root)
+        inbox.mkdir(parents=True, exist_ok=True)
+        documents.mkdir(parents=True, exist_ok=True)
+        extensions = set(settings["extensions"])
+
+        converted: list[tuple[Path, Path]] = []
+        errors: list[str] = []
+        now = time.time()
+        for source in sorted(inbox.iterdir()):
+            if cancel is not None and cancel.is_set():
+                break
+            if not source.is_file() or source.name.startswith("."):
+                continue
+            if source.suffix.lower() not in extensions:
+                continue
+            if now - source.stat().st_mtime < SETTLE_SECONDS:
+                # Still being written by whatever dropped it; the next pass takes it.
+                continue
+            try:
+                text, _encoding = sync_module.read_text(source)
+                markdown = convert_to_markdown(source, text)
+                target = unique_path(documents, source.stem, ".md")
+                target.write_text(markdown, encoding="utf-8")
+                converted.append((source, target))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{source.name}: {type(exc).__name__}: {exc}")
+
+        if converted:
+            try:
+                source_id = self.service.db.add_source(documents, kind="folder")
+                run_id = self.service.db.start_run(source_id)
+                stats = sync_module.sync_source(self.service.db, source_id, documents)
+                self.service.db.commit()
+                self.service.db.finish_run(run_id, status="ok", stats=stats.as_dict())
+                counters["ingested"] = len(converted)
+                counters["added"] = stats.added
+                counters["updated"] = stats.updated
+                counters["skipped_recent"] = stats.skipped
+
+                # The original always leaves the inbox: that is the "already handled" marker, and
+                # without it a second pass would convert the same drop again under a "-2" name and
+                # index a duplicate. ``archive`` only decides whether the original is kept.
+                processed.mkdir(parents=True, exist_ok=True)
+                for original, generated in converted:
+                    moved = unique_path(processed, original.stem, original.suffix)
+                    try:
+                        original.replace(moved)
+                    except OSError as exc:
+                        errors.append(f"归档 {original.name} 失败：{exc}")
+                        continue
+                    if settings["archive"]:
+                        counters["ingest_archived"] = int(counters["ingest_archived"]) + 1
+                    else:
+                        try:
+                            moved.unlink()
+                        except OSError as exc:
+                            errors.append(f"删除已处理文件 {moved.name} 失败：{exc}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"投递文件夹同步失败：{type(exc).__name__}: {exc}")
+
+        counters["ingest_errors"] = len(errors)
+        self._ingest_error = "；".join(errors[:3])
+        return counters
 
     # --------------------------------------------------------------------- pass
 
@@ -287,8 +538,19 @@ class Watcher:
             "added": 0,
             "updated": 0,
             "skipped_recent": 0,
+            "ingested": 0,
+            "ingest_archived": 0,
+            "ingest_errors": 0,
         }
 
+        # The watch folder runs first: its output is ordinary indexed content, and the re-index half
+        # below then sees it in the same pass instead of one pass later.
+        if self._ingest_enabled:
+            try:
+                counters.update(self.ingest_once())
+            except Exception as exc:  # noqa: BLE001 - the timer outlives a bad drop folder
+                counters["ingest_errors"] = int(counters.get("ingest_errors", 0)) + 1
+                errors.append(f"投递文件夹失败：{type(exc).__name__}: {exc}")
         if self._absorb_enabled:
             try:
                 self._absorb(counters)

@@ -37,13 +37,32 @@ class WatchOps:
         :meth:`knowledge_base.watch.Watcher.configure`, so a front end cannot ask for a value that
         would turn the timer into a spin. Only the keys that were sent are changed.
         """
-        return self.watcher.configure(enabled=args.get("enabled"), interval=args.get("interval"))
+        return self.watcher.configure(
+            enabled=args.get("enabled"),
+            interval=args.get("interval"),
+            ingest_folder=args.get("ingest_folder"),
+            ingest_extensions=args.get("ingest_extensions"),
+            ingest_archive=args.get("ingest_archive"),
+        )
 
     @op("watch_scan", heavy=True)
     def _op_watch_scan(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
-        """One pass: absorb what agents wrote, then re-index what changed.
+        """One pass: digest the watch folder, absorb what agents wrote, then re-index what changed.
 
         The pass reports its own errors instead of raising, so a broken queue entry shows up in the
         reply's ``last_error`` while the rest of the pass still runs.
         """
         return self.watcher.scan_once()
+
+    @op("watch_ingest", heavy=True)
+    def _op_watch_ingest(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        """Digest the watch folder right now instead of waiting for the timer.
+
+        This is the「立即消化」button. It runs the same code path the periodic pass does, then
+        reports this run's counters rather than the last pass's.
+        """
+        counters = self.watcher.ingest_once(cancel=cancel)
+        status = self.watcher.status()
+        for key, value in counters.items():
+            status[key] = value
+        return status

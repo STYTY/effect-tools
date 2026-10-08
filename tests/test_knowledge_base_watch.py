@@ -67,6 +67,15 @@ STATUS_KEYS_SPEC = {
     "skipped_recent",
     "seconds",
     "last_error",
+    # The watch folder (投递文件夹): its three settings plus the last pass's counters for it.
+    # Written out here as well on purpose - a rename in the module must fail this test rather
+    # than agree with itself.
+    "ingest_folder",
+    "ingest_extensions",
+    "ingest_archive",
+    "ingested",
+    "ingest_archived",
+    "ingest_errors",
 }
 
 DOC = """---

@@ -39,7 +39,8 @@ from knowledge_base.service import BackendService  # noqa: E402
 #: walks every registered source folder and can import files, so it is unbounded work - even though
 #: the *common* pass finds nothing and costs 0.02-0.05 s over 60 documents. Its ``watch_status`` and
 #: ``set_watch`` siblings only touch two ``meta`` rows, so they stay light and remain answerable
-#: while a scan is in flight.
+#: while a scan is in flight. ``watch_ingest`` is the watch folder's own pass (the「立即消化」button)
+#: and is heavy for the same reason: it converts and imports whatever was dropped.
 EXPECTED_HEAVY = {
     "load_model",
     "import",
@@ -52,6 +53,7 @@ EXPECTED_HEAVY = {
     "reindex_vectors",
     "export_model_pack",
     "watch_scan",
+    "watch_ingest",
 }
 
 

@@ -5,7 +5,13 @@ param(
     # 564 MB payload). Do not ship the result - it is markedly larger.
     [switch]$Fast,
     [string]$ModelCache = "$env:LOCALAPPDATA\effect-tools\models",
-    [string]$ModelRepo = "models--Qdrant--bge-small-zh-v1.5"
+    [string]$ModelRepo = "models--Qdrant--bge-small-zh-v1.5",
+    # Authenticode signing. Leave all three empty to skip it; see scripts\sign_artefacts.ps1.
+    [switch]$Sign,
+    [switch]$RequireSign,
+    [string]$SignPfx = "",
+    [string]$SignPfxPassword = "",
+    [string]$SignThumbprint = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -103,4 +109,33 @@ if (-not (Test-Path $output)) {
 Write-Host ("Built {0} ({1:N2} MB)" -f $output, ((Get-Item $output).Length / 1MB))
 if ($Fast) {
     Write-Host "NOTE: -Fast uses zlib compression. This artefact is for testing only; rebuild without -Fast before shipping."
+}
+
+# ------------------------------------------------------------------ signing
+# Signing is delegated to scripts\sign_artefacts.ps1 so a certificate is configured in exactly one
+# place. With -Sign, a missing certificate is an error (a release must not ship unsigned by
+# accident); without it, the installer plus the payload executables are signed only if a
+# certificate is already configured through ET_SIGN_* - otherwise nothing happens and the script
+# says why.
+if ($Sign -or $RequireSign) {
+    $signer = Join-Path $PSScriptRoot "sign_artefacts.ps1"
+    $signArgs = @()
+    if ($SignPfx) { $signArgs += @("-PfxPath", $SignPfx) }
+    if ($SignPfxPassword) { $signArgs += @("-PfxPassword", $SignPfxPassword) }
+    if ($SignThumbprint) { $signArgs += @("-Thumbprint", $SignThumbprint) }
+    if ($RequireSign) { $signArgs += "-Require" }
+    Write-Host "signing artefacts with scripts\sign_artefacts.ps1"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $signer @signArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "sign_artefacts.ps1 failed with exit code $LASTEXITCODE."
+    }
+} elseif ($env:ET_SIGN_PFX -or $env:ET_SIGN_THUMBPRINT) {
+    # A configured certificate is honoured automatically: whoever set the environment wants signed
+    # output, and forgetting a switch should not produce an unsigned release.
+    $signer = Join-Path $PSScriptRoot "sign_artefacts.ps1"
+    Write-Host "signing artefacts (ET_SIGN_* is set)"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $signer
+    if ($LASTEXITCODE -ne 0) {
+        throw "sign_artefacts.ps1 failed with exit code $LASTEXITCODE."
+    }
 }

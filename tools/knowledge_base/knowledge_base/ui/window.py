@@ -43,6 +43,7 @@ from knowledge_base.ui.settings import SettingsDialog, SettingsMixin
 from knowledge_base.ui.suggestions import SuggestionsMixin
 from knowledge_base.ui.tasks import TaskMixin
 from knowledge_base.ui.theme import ThemeMixin
+from knowledge_base.ui.treeview import KnowledgeTreeMixin
 
 #: The narrowest and widest a window may open at. The floor is the documented minimum size; the
 #: ceiling stops the initial window from being a wall on a very large canvas, because past ~2200 px
@@ -72,6 +73,7 @@ class KnowledgeBaseWindow(
     ReviewMixin,
     HelpMixin,
     SettingsMixin,
+    KnowledgeTreeMixin,
     QMainWindow,
 ):
     """The knowledge base window."""
@@ -773,6 +775,7 @@ class KnowledgeBaseWindow(
             "list_suggestions": self._finish_suggestions,
             "apply_suggestions": self._finish_apply_suggestions,
             "list_proposals": self._finish_proposals,
+            "knowledge_tree": self._finish_knowledge_tree,
             "proposal_counts": self._finish_proposal_counts,
             "accept_proposals": self._finish_accept_proposals,
             "reject_proposals": self._finish_reject_proposals,

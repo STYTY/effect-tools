@@ -270,6 +270,9 @@ class DocumentRow:
     mtime_ns: int
     status: str
     last_seen: str
+    #: Which registered source folder this document came from - the knowledge tree groups by it,
+    #: and having it on the row avoids a second query per document.
+    source_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -771,6 +774,7 @@ class Database:
             mtime_ns=row["mtime_ns"],
             status=row["status"],
             last_seen=row["last_seen"],
+            source_id=row["source_id"] if "source_id" in row.keys() else None,
         )
 
     def insert_document(

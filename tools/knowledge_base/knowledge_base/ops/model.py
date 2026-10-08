@@ -17,6 +17,56 @@ from knowledge_base.embed import MODEL_CATALOG, spec_for
 from knowledge_base.ops.registry import Progress, op
 
 
+#: The progress bar is driven on a fixed phase scale while the model loads, because loading is
+#: a sequence of very different steps (deploy a preset, download ~91 MB, load into memory, warm
+#: up) and only the download has a natural total of its own.
+LOAD_PHASES = 4
+
+
+def _phase_progress(progress: Progress, start: int, span: int = 1) -> Progress:
+    """Map a nested reporter's own scale onto the load-model phase scale.
+
+    ``model_store`` reports bytes while a file transfers and file counts while a repository
+    walks, so a raw pass-through mixes two scales into one bar: the window received
+    ``12000000/90400000`` mid-download and then snapped to 100% when the phase count reached
+    ``4/4``. That is exactly the "progress only appears once the download has finished"
+    behaviour, and it is a display bug rather than a download bug.
+
+    Every nested report is therefore folded into the ``[start, start + span]`` band, and the
+    text carries the real detail so nothing is lost.
+    """
+    state = {"order": -1}
+
+    def report(done: int, total: int, text: str) -> None:
+        try:
+            done_i, total_i = int(done), int(total)
+        except (TypeError, ValueError):
+            done_i, total_i = 0, 0
+        order = total_i if total_i > 0 else 0
+        if order > state["order"]:
+            state["order"] = order
+        elif total_i > 0:
+            total_i = state["order"]
+
+        if total_i > 0:
+            fraction = min(max(done_i / total_i, 0.0), 1.0)
+            scaled = start + fraction * span
+            detail = f"{fraction * 100:.0f}%"
+        else:
+            # A file-count report of N files is a step marker, not a byte total.
+            scaled = float(start)
+            detail = f"{max(done_i, 1)} 个文件"
+        if text:
+            detail = f"{detail}  {text}"
+        # Never let a nested report land exactly on the next phase's mark: the phase
+        # reporter owns that boundary.
+        ceiling = start + span
+        value = float(start) if ceiling <= start else min(scaled, ceiling - 0.01)
+        progress(value, float(LOAD_PHASES), detail)
+
+    return report
+
+
 class ModelOps:
     """Which model is active, and how it gets onto the machine."""
 
@@ -87,12 +137,12 @@ class ModelOps:
 
         offline_pack = args.get("offline_pack")
         if offline_pack:
-            progress(0, 4, "导入离线模型包…")
+            progress(0, LOAD_PHASES, "导入离线模型包…")
             self.import_offline_pack(Path(str(offline_pack)))
-            progress(1, 4, "离线包已就位")
+            progress(1, LOAD_PHASES, "离线包已就位")
 
         self._sync_vector_dim()
-        progress(1, 4, "准备模型…")
+        progress(1, LOAD_PHASES, "准备模型…")
         if cancel.is_set():
             return {"cancelled": True}
 
@@ -107,15 +157,15 @@ class ModelOps:
             )
             if deployed:
                 used_source = "安装包内预置模型"
-                progress(2, 4, "预置模型已就位")
+                progress(2, LOAD_PHASES, "预置模型已就位")
 
         if not self.embedder.is_cached():
-            progress(2, 4, f"下载模型 {self.model_id}…")
+            progress(2, LOAD_PHASES, f"下载模型 {self.model_id}…")
             result = model_store.download_model(
                 self.embedder.hf_repo,
                 self.embedder.cache_dir,
                 endpoint=self.endpoint,
-                progress=progress,
+                progress=_phase_progress(progress, 2, 1),
                 cancel=cancel,
             )
             if cancel.is_set():
@@ -127,7 +177,7 @@ class ModelOps:
                 )
             used_source = f"{result.source}（{result.seconds:.1f}s）"
 
-        progress(3, 4, "加载模型到内存…")
+        progress(3, LOAD_PHASES, "加载模型到内存…")
         with self._embed_lock:
             loaded = self.embedder.ensure_model()
         if not loaded:
@@ -135,13 +185,13 @@ class ModelOps:
             # away and fetch the model properly instead of reporting the model as unavailable.
             reason = self.embedder.reason or "模型加载失败"
             debug_log(f"load_model: first attempt failed -> {reason}")
-            progress(3, 4, "缓存中的模型疑似不完整，正在重新下载…")
+            progress(3, LOAD_PHASES, "缓存中的模型疑似不完整，正在重新下载…")
             self.embedder.purge_model_cache()
             result = model_store.download_model(
                 self.embedder.hf_repo,
                 self.embedder.cache_dir,
                 endpoint=self.endpoint,
-                progress=progress,
+                progress=_phase_progress(progress, 3, 1),
                 cancel=cancel,
             )
             if cancel.is_set():
@@ -159,7 +209,7 @@ class ModelOps:
                     f"{reason}；重新下载后仍无法加载：{self.embedder.reason or '未知原因'}"
                 )
 
-        progress(4, 4, "预热推理…")
+        progress(4, LOAD_PHASES, "预热推理…")
         with self._embed_lock:
             self.embedder.embed_query("warmup")
         return {

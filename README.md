@@ -129,6 +129,22 @@ Outline of the protocol:
 
 **The review gate makes agent output a proposal, not an edit.** `enrich` text does not rewrite a document: it becomes a `变更提案` (change proposal), shown side by side against the current content for you to accept or reject. The same gate protects content you have approved by hand — once you mark a chunk `锁定检阅` (locking it at its content hash), a later re-import or agent run never silently overwrites it; the difference is queued as a proposal and the library keeps the version you approved until you accept the change.
 
+### Watch folder (投递文件夹)
+
+The inbox above is for tasks the app hands *out*. The watch folder is the other direction: point the settings dialog at a directory and anything dropped into it gets indexed without a click.
+
+```text
+<watch root>/
+  inbox/       ← drop .md / .markdown / .txt / .json here
+  documents/   ← generated Markdown; this is what gets indexed
+  processed/   ← the original is moved here, so it is never ingested twice
+```
+
+- The extension list is configurable (default `.md .markdown .txt .json`). Text and JSON are wrapped into a Markdown document — JSON inside a fenced block, so its braces cannot be read as structure.
+- A file whose mtime is younger than ~3 s waits for the next pass, so a half-written drop is never indexed.
+- The periodic scan digests it automatically; `立即消化` (`watch_ingest`) does it on demand instead of waiting for the timer.
+- The original **always leaves `inbox/`** — that move is what marks it handled. With `archive` on it is kept under `processed/`; with `archive` off it is deleted once indexed. Both were chosen over re-ingesting the same drop under a `-2` name and indexing a duplicate.
+
 ## Build from source
 
 Two scripts, both wrappers around PyInstaller and NSIS. They derive every path from their own location, so they run from any checkout.
@@ -169,6 +185,32 @@ Timing on the development machine (from the build's own `build\last-build.json`)
 The payload is pruned after assembly — 167.9 MB (−29.7%, 412 files) removed from a 564.9 MB tree, bringing it to 397.1 MB — by dropping Qt plugin groups the apps never import (software OpenGL rasteriser, QML/Quick engine, virtual keyboard, unused platform plugins, translation catalogues other than the Chinese and English ones). `qwindows.dll`, the styles plugin, the image-format plugins, the EROFS runtime and the licence texts are deliberately kept. Both installers contain **zero `.onnx`** files unless `-BundleModel` was used.
 
 `release\effect-tools` and `installer\output\` are build outputs and are not committed.
+
+### Elevation and code signing
+
+The installer carries `RequestExecutionLevel admin`, so Windows raises the UAC prompt when it is opened — it writes to `$PROGRAMFILES64` and to `HKLM`. Without that line the extraction fails later with an access-denied write instead of failing up front. The script also declares `ManifestSupportedOS all` and `ManifestDPIAware true` (without the first, Windows 8.1+ reports a faked version to the process; without the second, the window is bitmap-scaled and blurry at 125%/150% scaling), and embeds a version resource so the file's Properties tab and the UAC prompt show the product and vendor rather than nothing.
+
+**`RequestExecutionLevel` does not remove the "unknown publisher" warning.** That warning comes from the file being unsigned, and only an Authenticode signature changes it. A code-signing certificate has to be issued by a trusted CA to a verified identity, so it cannot live in this repository — what is here is the wiring:
+
+```powershell
+# once a certificate exists (either form works)
+.\scripts\sign_artefacts.ps1 -PfxPath C:\secrets\codesign.pfx -PfxPassword $env:ET_SIGN_PFX_PASSWORD
+.\scripts\sign_artefacts.ps1 -Thumbprint 0123456789ABCDEF...
+
+# or let the installer build sign whatever it produced
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_installer.ps1 -Sign
+```
+
+| Environment variable | Meaning |
+| --- | --- |
+| `ET_SIGN_PFX` | Path to a `.pfx`; honoured automatically by `build_installer.ps1`, no switch needed |
+| `ET_SIGN_PFX_PASSWORD` | Its password |
+| `ET_SIGN_THUMBPRINT` | Certificate thumbprint from the Windows store (no password on the command line) |
+| `ET_SIGN_TIMESTAMP` | Timestamp server (default `http://timestamp.digicert.com`) |
+
+`sign_artefacts.ps1` signs with SHA-256 and an RFC 3161 timestamp so the signature outlives the certificate, then verifies each file with `Get-AuthenticodeSignature`. With no certificate configured it explains what is missing and exits 0, so an unsigned build still works; `-Require` (or `-RequireSign` on the installer build) turns that into a failure instead, because a release must not ship unsigned by accident.
+
+Note that signing fixes the publisher name; **SmartScreen reputation is a separate thing** and builds up over time (or immediately, with an EV certificate).
 
 ## Project layout
 

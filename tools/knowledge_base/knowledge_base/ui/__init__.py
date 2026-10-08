@@ -19,6 +19,7 @@ module               responsibility
 ``help``             the in-app help dialog over ``knowledge_base.help``
 ``settings``         ``SettingsDialog`` and the model/backend lifecycle
 ``tasks``            heavy operations, cancellation and their completion reports
+``treeview``         the 知识树 view: the library as headings / folders / analysis results
 ``window``           ``KnowledgeBaseWindow``: state, signal wiring, request lifecycle
 ===================  ==========================================================================
 
@@ -47,5 +48,6 @@ __all__ = [
     "help",
     "settings",
     "tasks",
+    "treeview",
     "window",
 ]

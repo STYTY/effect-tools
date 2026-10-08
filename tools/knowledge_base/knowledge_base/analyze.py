@@ -29,7 +29,18 @@ from typing import Iterable, Sequence
 #: Deterministic dimensions: (name, pattern, case-insensitive). Case sensitivity matters for
 #: identifiers - matching camelCase under IGNORECASE makes every lowercase word an identifier.
 RULES: tuple[tuple[str, str, bool], ...] = (
-    ("date", r"\b(?:19|20)\d{2}\s*[-/年]\s*(?:0?[1-9]|1[0-2])\s*(?:[-/月]\s*(?:0?[1-9]|[12]\d|3[01])\s*日?)?", False),
+    # The date rule is written so a full date is never read as a prefix of itself. The obvious
+    # form - "(?:0?[1-9]|1[0-2])" followed by an optional day group - matched "2026-10-08" as
+    # "2026-1" (the single digit won the alternation and the day group was skipped) and turned
+    # "2019-03-15" into "2019-03-1". Two things fix that: two-digit months are tried first, and
+    # the day is optional only when its separator is absent, so a trailing "-", "/", "月" or "日"
+    # forces the day to parse rather than letting the match stop early.
+    ("date",
+     r"\b(?:19|20)\d{2}"
+     r"(?:\s*年\s*(?:1[0-2]|0?[1-9])\s*月(?:\s*(?:3[01]|[12]\d|0?[1-9])\s*日)?"
+     r"|\s*[-/]\s*(?:1[0-2]|0?[1-9])(?:\s*[-/]\s*(?:3[01]|[12]\d|0?[1-9])\s*日?)?"
+     r"|\s*年\s*(?:1[0-2]|0?[1-9]))",
+     False),
     ("version", r"\bv?\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.]+)?\b", False),
     ("path", r"(?:[A-Za-z]:\\[^\s\"'<>|]+|(?:/[\w.\-]+){2,}/?|\.\.?/[\w.\-/]+)", False),
     ("url", r"https?://[^\s\"'<>)\]]+", True),

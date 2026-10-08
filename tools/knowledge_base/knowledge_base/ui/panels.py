@@ -46,6 +46,7 @@ from knowledge_base.ui.constants import (
     SEARCH_MODES,
     SORT_MODES,
 )
+from knowledge_base.ui.treeview import MODE_LABELS as TREE_MODE_LABELS
 
 #: A filing suggestion at or above this score is pre-checked in the review dialog. Measured on the
 #: 60-document corpus: prototype similarity puts a clearly-matching document at >=0.93 and a
@@ -560,6 +561,17 @@ class PanelsMixin:
         )
         row.addWidget(self.proposal_button)
         self.buttons.append(self.proposal_button)
+        # 知识树: one button that walks the three views, because the label carries the current mode.
+        # Three separate buttons would push 刷新 off the row and make the reader answer "which view
+        # am I in?" by reading three labels instead of one.
+        self.tree_button = QPushButton(f"知识树：{TREE_MODE_LABELS[0][1]}")
+        self.tree_button.clicked.connect(self._cycle_knowledge_tree)
+        self.tree_button.setToolTip(
+            "把整库显示成树：按标题层级（每篇的 H1/H2/H3 大纲）、按目录结构（内容在磁盘上的归属）、"
+            "按梳理结果（智能梳理抽取出的维度与取值）。点一次换一种视图。"
+        )
+        row.addWidget(self.tree_button)
+        self.buttons.append(self.tree_button)
         add("刷新", self.refresh_all)
         self.refresh_button = self.buttons[-1]
         self.refresh_button.setToolTip("重新读取文档统计、分类、标签、建议数与提案数（F5）。")
