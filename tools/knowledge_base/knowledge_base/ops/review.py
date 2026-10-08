@@ -30,6 +30,90 @@ SOURCE_LABELS = {
     proposals.SOURCE_REVIEW: "人工检阅",
 }
 
+#: How much of a selection is kept as the lock note. A reviewer who selects three paragraphs should
+#: not paste three paragraphs into a note field; the chunk itself is the lock, the note is the
+#: record of what was read.
+MAX_LOCK_NOTE = 240
+
+#: Cap on the diff that travels with a proposal. The dialog shows a side-by-side comparison; past a
+#: few hundred lines nobody reads it, and the payload would be sent on every refresh.
+MAX_DIFF_LINES = 400
+
+
+def diff_segments(previous: str, proposed: str, *, context: int = 2) -> list[dict]:
+    """A line-level diff a dialog can highlight directly.
+
+    ``summarize_change`` answers "how much changed" with counts; this answers "which lines", which
+    is what a side-by-side view needs in order to mark them. It is a plain longest-common-subsequence
+    walk, deliberately not a third-party diff: the inputs are single chunks, not files, so the
+    quadratic table is small and the dependency is not worth it.
+
+    Each segment is ``{"op": "equal"|"insert"|"delete", "lines": [...]}``, in reading order.
+    Unchanged runs longer than ``2 * context`` are collapsed into one ``"skip"`` segment carrying
+    how many lines are hidden, so a one-word edit in a long paragraph does not produce a wall of
+    unchanged text.
+    """
+    old = (previous or "").splitlines()
+    new = (proposed or "").splitlines()
+    # LCS table over lines. Chunks are short; the guard keeps a pathological input bounded.
+    if len(old) * len(new) > 250_000:
+        return [{"op": "replace-all", "lines": new[:MAX_DIFF_LINES]}]
+
+    table = [[0] * (len(new) + 1) for _ in range(len(old) + 1)]
+    for i in range(len(old) - 1, -1, -1):
+        row, next_row = table[i], table[i + 1]
+        for j in range(len(new) - 1, -1, -1):
+            row[j] = next_row[j + 1] + 1 if old[i] == new[j] else max(next_row[j], row[j + 1])
+
+    raw: list[tuple[str, str]] = []
+    i = j = 0
+    while i < len(old) and j < len(new):
+        if old[i] == new[j]:
+            raw.append(("equal", old[i]))
+            i += 1
+            j += 1
+        elif table[i + 1][j] >= table[i][j + 1]:
+            raw.append(("delete", old[i]))
+            i += 1
+        else:
+            raw.append(("insert", new[j]))
+            j += 1
+    while i < len(old):
+        raw.append(("delete", old[i]))
+        i += 1
+    while j < len(new):
+        raw.append(("insert", new[j]))
+        j += 1
+
+    # Merge runs, then collapse the unchanged runs that sit between changes.
+    runs: list[dict] = []
+    for op, line in raw:
+        if runs and runs[-1]["op"] == op:
+            runs[-1]["lines"].append(line)
+        else:
+            runs.append({"op": op, "lines": [line]})
+
+    kept: list[dict] = []
+    for index, run in enumerate(runs):
+        if run["op"] != "equal":
+            kept.append(run)
+            continue
+        first, last = index == 0, index == len(runs) - 1
+        head = run["lines"][:context] if not first else []
+        tail = run["lines"][-context:] if not last else []
+        hidden = len(run["lines"]) - len(head) - len(tail)
+        if head:
+            kept.append({"op": "equal", "lines": head})
+        if hidden > 0:
+            kept.append({"op": "skip", "lines": [], "hidden": hidden})
+        if tail:
+            kept.append({"op": "equal", "lines": tail})
+
+    total = sum(len(segment["lines"]) for segment in kept)
+    if total > MAX_DIFF_LINES:
+        kept = kept[:MAX_DIFF_LINES]
+    return kept
+
 
 class ReviewOps:
     """List, accept and reject proposals; lock and unlock chunks."""
@@ -59,8 +143,14 @@ class ReviewOps:
             "previous_text": previous or "",
             "proposed_text": proposed or "",
             "summary": proposals.summarize_change(previous, proposed),
+            # The dialog draws this directly: per-line added/deleted marks instead of making the
+            # reader compare two panes by eye.
+            "diff": diff_segments(previous or "", proposed or ""),
             "status": str(row.get("status") or "pending"),
             "created_at": str(row.get("created_at") or ""),
+            # Batch actions are only offered for things that can actually be applied; a proposal
+            # that would fail on accept is shown with its reason instead of being pre-ticked.
+            "reviewable": bool(str(row.get("status") or "pending") == "pending"),
         }
 
     @op("list_proposals")
@@ -87,13 +177,21 @@ class ReviewOps:
         The count is what the preview pane's label shows; ``target_chunk_id``/``target_locked`` are
         what its 「锁定检阅」 button acts on, and ``fully_locked`` tells the caller whether there is
         still an unlocked chunk left to walk to.
+
+        ``details`` is the same information in reading order, one entry per *locked* chunk, carrying
+        the heading it sits under, a short excerpt, when it was reviewed and by what. That is what
+        makes 「哪些内容已锁定」 answerable inside the document: the pane can mark each reviewed
+        paragraph and say when it was approved, instead of showing one aggregate count.
         """
         document_id = int(args["document_id"])
         locks = proposals.locks_for_document(self.db, document_id)
         chunks = self.db.query(
-            "SELECT id, sha256 FROM chunks WHERE doc_id = ? ORDER BY ordinal, id", (document_id,)
+            "SELECT id, ordinal, heading_path, body, sha256 FROM chunks "
+            "WHERE doc_id = ? ORDER BY ordinal, id",
+            (document_id,),
         )
         locked_ids = {int(entry["chunk_id"]) for entry in locks}
+        lock_by_chunk = {int(entry["chunk_id"]): entry for entry in locks}
         # The toggle acts on the chunk the user is looking at, not blindly on the first one: the
         # preview pane names a chunk and the pane's own button locks that one. With no name given
         # the first unlocked chunk is used, which is what "lock this document" means.
@@ -105,8 +203,29 @@ class ReviewOps:
             target = next((row for row in chunks if int(row["id"]) not in locked_ids), None)
         if target is None and chunks:
             target = chunks[0]
+
+        details = []
+        for row in chunks:
+            chunk_id = int(row["id"])
+            lock = lock_by_chunk.get(chunk_id)
+            if lock is None:
+                continue
+            details.append({
+                "chunk_id": chunk_id,
+                "ordinal": int(row["ordinal"]),
+                "heading_path": str(row["heading_path"] or ""),
+                "excerpt": " ".join(str(row["body"] or "").split())[:80],
+                "locked_at": str(lock.get("locked_at") or ""),
+                "source": str(lock.get("source") or ""),
+                "source_label": SOURCE_LABELS.get(
+                    str(lock.get("source") or ""), str(lock.get("source") or "")
+                ),
+                "sha256": str(lock.get("content_sha256") or "")[:12],
+            })
+
         return {
             "locks": locks,
+            "details": details,
             "count": len(locks),
             "chunk_count": len(chunks),
             "target_chunk_id": int(target["id"]) if target is not None else None,
@@ -188,6 +307,81 @@ class ReviewOps:
             note=str(args.get("note") or "") or None,
         )
         return {"ok": True, "chunk_id": chunk_id, "document_id": document_id, "sha256": digest[:12]}
+
+    @op("lock_at")
+    def _op_lock_at(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        """Lock the chunk the reader selected text in, and remember what they actually reviewed.
+
+        Selection-based locking exists because the previous flow was too easy to miss: the button
+        acted on whatever chunk the pane happened to be showing, so a reviewer who had selected a
+        paragraph could lock a different one. Here the selection decides the chunk.
+
+        A lock covers a whole chunk, because that is the unit the sync gate compares. A selection
+        inside a chunk therefore locks that chunk and records the selected text as the note, so the
+        marker can say *what* was read rather than implying the whole chunk was. The decision is
+        reported back (``exact``) instead of being silently widened.
+        """
+        text = str(args.get("text") or "").strip()
+        if not text:
+            raise ValueError("没有选中文本")
+        document_id = int(args["document_id"])
+        if len(text) > MAX_LOCK_NOTE:
+            text = text[:MAX_LOCK_NOTE].rstrip() + "…"
+
+        needle = " ".join(text.split()).lower()
+        rows = self.db.query(
+            "SELECT id, ordinal, heading_path, body FROM chunks WHERE doc_id = ? ORDER BY ordinal, id",
+            (document_id,),
+        )
+        match = None
+        for row in rows:
+            haystack = " ".join(str(row["body"] or "").split()).lower()
+            if needle and needle in haystack:
+                match = row
+                break
+        if match is None:
+            # Fall back to the longest line of the selection: a reviewer may have dragged across a
+            # boundary, and half a paragraph is still a real anchor.
+            for piece in sorted((p.strip() for p in text.splitlines()), key=len, reverse=True):
+                if len(piece) < 8:
+                    continue
+                candidate = " ".join(piece.split()).lower()
+                for row in rows:
+                    haystack = " ".join(str(row["body"] or "").split()).lower()
+                    if candidate in haystack:
+                        match = row
+                        break
+                if match is not None:
+                    break
+        if match is None:
+            return {
+                "ok": False,
+                "reason": "选中的文字不在本文档任何文本块里（可能来自标题或渲染后的表格）。"
+                          "请选中正文段落再锁定。",
+            }
+
+        chunk_id = int(match["id"])
+        body = " ".join(str(match["body"] or "").split())
+        exact = needle in body.lower() and len(needle) >= len(body) - 2
+        proposals.lock_chunk(
+            self.db,
+            chunk_id,
+            document_id,
+            text=str(match["body"] or ""),
+            source=proposals.SOURCE_REVIEW,
+            note=text,
+        )
+        return {
+            "ok": True,
+            "chunk_id": chunk_id,
+            "document_id": document_id,
+            "ordinal": int(match["ordinal"]),
+            "heading_path": str(match["heading_path"] or ""),
+            "excerpt": body[:80],
+            "sha256": proposals.locked_sha(self.db, chunk_id),
+            "exact": exact,
+            "note": text,
+        }
 
     @op("unlock_chunk")
     def _op_unlock_chunk(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:

@@ -129,6 +129,14 @@ Outline of the protocol:
 
 **The review gate makes agent output a proposal, not an edit.** `enrich` text does not rewrite a document: it becomes a `变更提案` (change proposal), shown side by side against the current content for you to accept or reject. The same gate protects content you have approved by hand — once you mark a chunk `锁定检阅` (locking it at its content hash), a later re-import or agent run never silently overwrites it; the difference is queued as a proposal and the library keeps the version you approved until you accept the change.
 
+### Reviewing content (`锁定检阅`)
+
+Locking a chunk records its content hash, and from then on a re-import or an agent run may not overwrite it — the difference becomes a proposal instead. Three things make that practical rather than a hidden switch:
+
+- **The selection decides the chunk.** `lock_at` takes the text the reader selected and locks the chunk that contains it, instead of acting on whatever chunk the pane happened to be showing. A lock always covers a whole chunk, because that is the unit the sync gate compares, so a partial selection is reported as `exact: false` and the selected text is stored as the lock's note — the record of what was actually read rather than an implication that the whole paragraph was.
+- **The result is visible.** `list_locks` answers with `details`: every locked chunk in reading order, with its heading, an excerpt, the time it was reviewed and what reviewed it (人工检阅 / 增量同步 / 智能体). The pane can mark each reviewed paragraph rather than showing one aggregate count.
+- **Proposals arrive with their diff.** Each proposal carries `diff`, a line-level `equal`/`insert`/`delete`/`skip` breakdown with context, so a side-by-side view can highlight the change instead of making the reader compare two panes by eye. `accept_proposals`/`reject_proposals` already take a list of ids — an empty list means "everything pending" — so batch accept/reject needs no new endpoint.
+
 ### Watch folder (投递文件夹)
 
 The inbox above is for tasks the app hands *out*. The watch folder is the other direction: point the settings dialog at a directory and anything dropped into it gets indexed without a click.
@@ -264,8 +272,8 @@ For the EROFS parser, `fsck.erofs.exe` and the Cygwin DLLs are expected in `tool
 - At the knowledge base's minimum window size (1240×760) the reading column gives about 28.8 CJK glyphs per line, below the comfortable band. Collapsing a side column is planned, not implemented.
 - The review gate pairs a locked chunk with an incoming edit by that chunk's stored ordinal when the text was rewritten. A rewrite that also moves the chunk can pair the wrong rows.
 - UI verification screenshots taken on a headless setup render Chinese as boxes: the offscreen Qt platform in that environment has no CJK font.
-
-Current build blocker in this working tree: `scripts/build_portable.ps1` does not parse. Lines 406 and 410 open a loop body without the `for` keyword, so PowerShell reports 5 parse errors before executing a single line and the two build commands above fail immediately. Fix those two lines first; `scripts/build_installer.ps1` parses cleanly (0 errors).
+- The date extractor reads `CHG-2026-0417` as `2026-04`, because a change number can contain a `YYYY-MM` substring. The path extractor stops at a backtick and does not recognise `%VAR%` prefixes. Both are pinned by tests in `tests/test_knowledge_base_samples.py` and documented in [samples/README.md](samples/README.md) rather than left as surprises.
+- **The knowledge tree and the review-gate improvements are complete on the service side, with tests; the Qt wiring for them is not finished.** `knowledge_tree` (three modes), `lock_at`, `list_locks`'s `details` and the per-proposal `diff` are all implemented and asserted, and the tree already has a view (`ui/treeview.py`, reachable through the toolbar's 知识树 button). What is still missing is the panel-level work: drawing inline lock markers in the reading pane, taking the selection into `lock_at` from the preview widget, and pre-ticking rows in the 变更提案 dialog from the `diff`. Until that lands, the capabilities are reachable through the operations but not through every control a reviewer would look for.
 
 ## Licensing
 
