@@ -274,7 +274,20 @@ python scripts/validate.py    # byte-compiles src/ and tools/, then runs pytest 
 pytest tests -q               # tests only
 ```
 
-The suite is headless and currently reports 220 passed.
+The suite is headless and currently reports **413 passed**.
+
+### Running the whole suite locally
+
+Two of its parts only run when the machine has something CI does not always have, so a bare `pytest tests` quietly does less than it appears to:
+
+| Requirement | What it unlocks | Why it is not in the repo |
+| --- | --- | --- |
+| `tools/erofs_parser/bin/` | `test_erofs_parser_core.py` | The Cygwin runtime is fetched by CI, not committed (`.gitignore` covers the directory) |
+| A **writable** model cache containing the ONNX file | the two model-backed tests in `test_knowledge_base_retrieval_quality.py` | The model is 90 MB |
+
+Both are found automatically when present: the EROFS test looks in `tools/erofs_parser/bin/`, and the benchmark asks `knowledge_base.embed.default_cache_dir()` and skips itself if the file is missing. The cache must be *writable* as well as present, because the loader writes a snapshot directory even for a cached model — a read-only cache fails with `模型缓存目录不可写`, which looks like a missing model but is not.
+
+CI installs the pinned `requirements.txt` and `-e .`. Reproducing that locally in a venv is the reliable way to test, since the bundled interpreter can drift from those pins. Note that `pypi.org` is not always reachable while the regional mirrors are; `-i https://pypi.tuna.tsinghua.edu.cn/simple` works.
 
 `.github/workflows/ci.yml` (`Main Branch CI`) runs on pull requests against `main`, pushes to `main`, and manual dispatch, on `windows-latest` with Python 3.12: it installs `requirements.txt` and `-e .`, downloads the pinned EROFS runtime (`affggh/erofs-utils-cygwin` release `1.4-dirty`), and runs `python scripts/validate.py`.
 

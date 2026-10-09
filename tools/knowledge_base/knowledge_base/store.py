@@ -20,7 +20,7 @@ import os
 import sqlite3
 import threading
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -225,6 +225,37 @@ def default_db_path() -> Path:
     if base:
         return Path(base) / "effect-tools" / "knowledge.db"
     return Path.home() / ".effect-tools" / "knowledge.db"
+
+
+def jsonable(value, depth: int = 0):
+    """A copy of ``value`` that :func:`json.dumps` cannot reject.
+
+    Front matter arrives as whatever PyYAML resolved, and YAML types an unquoted ``2026-10-08`` as a
+    ``datetime.date``. ``json.dumps`` has no encoder for that, so ``insert_document`` raised
+    ``TypeError: Object of type date is not JSON serializable`` and the *whole import* failed - any
+    note with a dated header could not be ingested at all.
+
+    Converted rather than dropped or refused, because a date is meaningful metadata and losing it
+    would silently degrade the ``date`` facet downstream. ``date``/``datetime``/``time`` become their
+    ISO form, which is the text the author actually wrote; sets and tuples become lists; anything
+    else exotic becomes its ``str``. Mapping keys are stringified because JSON requires it.
+
+    ``depth`` bounds the recursion so a self-referential YAML anchor cannot spin here; past the limit
+    the value is stringified like any other object.
+    """
+    if depth > 12:
+        return str(value)
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(key): jsonable(item, depth + 1) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [jsonable(item, depth + 1) for item in value]
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return str(value)
 
 
 def _tags_from_front_matter(front_matter: str | None) -> list[str]:
@@ -805,7 +836,7 @@ class Database:
                     sha256,
                     size,
                     mtime_ns,
-                    json.dumps(front_matter, ensure_ascii=False),
+                    json.dumps(jsonable(front_matter), ensure_ascii=False),
                     now,
                     now,
                 ),
@@ -839,7 +870,7 @@ class Database:
                     sha256,
                     size,
                     mtime_ns,
-                    json.dumps(front_matter, ensure_ascii=False),
+                    json.dumps(jsonable(front_matter), ensure_ascii=False),
                     utc_now(),
                     doc_id,
                 ),
