@@ -574,6 +574,17 @@ class PanelsMixin:
         )
         row.addWidget(self.tree_button)
         self.buttons.append(self.tree_button)
+        # 导出: one organised Markdown file. Sits beside 知识树 because the two answer the same
+        # question - "what is in this library?" - one on screen and one as a document to hand over.
+        self.export_button = QPushButton("导出整理稿")
+        self.export_button.clicked.connect(self.open_export_dialog)
+        self.export_button.setToolTip(
+            "把知识库导出成一个**分层级的 Markdown 文档**：\n"
+            "目录 + 整库知识汇总 + 每篇文档按选定方式归到章节下。\n"
+            "文档自身的标题会自动降级，保证层级不冲突。"
+        )
+        row.addWidget(self.export_button)
+        self.buttons.append(self.export_button)
         add("刷新", self.refresh_all)
         self.refresh_button = self.buttons[-1]
         self.refresh_button.setToolTip("重新读取文档统计、分类、标签、建议数与提案数（F5）。")

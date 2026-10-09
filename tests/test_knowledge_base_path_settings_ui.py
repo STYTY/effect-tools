@@ -235,6 +235,104 @@ def test_the_hint_disappears_once_the_folder_is_configured(window, settings) -> 
     assert window._watch_folder_hint() == ""
 
 
+# ------------------------------------------------------------------ export dialog
+
+
+def test_the_toolbar_offers_an_organised_export(window) -> None:
+    assert window.export_button.text() == "导出整理稿"
+    assert callable(window.open_export_dialog)
+    assert "kb_export" in window._finish_handlers
+
+
+def test_the_export_dialog_asks_for_the_two_decisions_that_matter(window) -> None:
+    """Scope and organisation cannot be inferred from the selection, so they are asked explicitly."""
+    from knowledge_base.export_md import DEFAULT_SCHEME, SCHEMES
+    from knowledge_base.ui.export_dialog import ExportDialog
+
+    dialog = ExportDialog(window)
+
+    assert dialog.scope.itemText(0) == "整个知识库"
+    assert dialog.scope.itemData(0) == 0, "0 is what 'whole library' means everywhere else"
+    assert [dialog.scheme.itemData(i) for i in range(dialog.scheme.count())] == list(SCHEMES)
+    assert dialog.scheme.currentData() == DEFAULT_SCHEME
+    # and the three switches are on by default
+    assert dialog.include_summary.isChecked()
+    assert dialog.include_toc.isChecked()
+    assert dialog.include_paths.isChecked()
+
+
+def test_the_export_dialog_payload_matches_what_the_operation_accepts(window) -> None:
+    from knowledge_base.ui.export_dialog import ExportDialog
+
+    dialog = ExportDialog(window)
+    dialog.path.setText("X:/out.md")
+    dialog.scheme.setCurrentIndex([dialog.scheme.itemData(i) for i in range(dialog.scheme.count())]
+                                 .index("flat"))
+    dialog.include_toc.setChecked(False)
+
+    payload = dialog.payload()
+
+    assert payload["out"] == "X:/out.md"
+    assert payload["scheme"] == "flat"
+    assert payload["collection_id"] == 0
+    assert payload["include_toc"] is False
+    assert set(payload) <= {
+        "out", "collection_id", "scheme", "include_summary", "include_toc", "include_paths",
+    }, "the dialog must not invent arguments the operation does not take"
+
+
+def test_the_default_export_path_is_named_after_the_scope(window) -> None:
+    from knowledge_base.ui.export_dialog import ExportDialog
+
+    dialog = ExportDialog(window)
+    assert dialog._default_path().name.endswith(".md")
+    assert "整个知识库" in dialog._default_path().name
+
+
+def test_the_export_report_names_the_file_and_lists_missing_documents(window) -> None:
+    """A bare "done" is not usable; the path and any dropped documents have to be visible."""
+    reports: list[tuple[str, str]] = []
+    window._show_task_report = lambda title, report: reports.append((title, report))
+
+    window._finish_kb_export("kb_export", 0, {
+        "path": r"D:\kb\整理稿.md",
+        "scope": "整个知识库",
+        "scheme_label": "按归档分类",
+        "documents": 12,
+        "sections": 3,
+        "bytes": 40960,
+        "missing": 1,
+        "missing_documents": ["docs/gone.md"],
+    })
+
+    assert reports, "no report was produced"
+    title, report = reports[0]
+    assert "整理稿" in title
+    assert r"D:\kb\整理稿.md" in report
+    assert "12 篇" in report
+    assert "40.0 KB" in report
+    assert "docs/gone.md" in report, "a missing document must be named, not just counted"
+    assert window._last_export_path.endswith("整理稿.md")
+
+
+def test_a_cancelled_export_says_so_and_reports_no_file(window) -> None:
+    messages: list[str] = []
+    window._show_task_report = lambda title, report: messages.append(title)
+
+    window._finish_kb_export("kb_export", 0, {"cancelled": True, "path": "", "written": False})
+
+    assert messages == [], "a cancelled export must not produce a success report"
+
+
+def test_an_export_that_produced_nothing_is_reported_not_celebrated(window) -> None:
+    messages: list[str] = []
+    window._show_task_report = lambda title, report: messages.append(title)
+
+    window._finish_kb_export("kb_export", 0, {"path": ""})
+
+    assert messages == [], "an export with no file must not claim success"
+
+
 # ------------------------------------------------------------------ end to end
 
 def test_a_folder_chosen_in_the_panel_actually_reaches_the_database(

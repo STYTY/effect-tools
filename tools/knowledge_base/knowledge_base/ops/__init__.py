@@ -14,6 +14,7 @@ that instance state, never local variables.
 from knowledge_base.ops.agent import AgentOps
 from knowledge_base.ops.analysis import AnalysisOps
 from knowledge_base.ops.browse import BrowseOps
+from knowledge_base.ops.export import ExportOps
 from knowledge_base.ops.library import LibraryOps
 from knowledge_base.ops.maintenance import MaintenanceOps
 from knowledge_base.ops.model import ModelOps
@@ -28,6 +29,7 @@ __all__ = [
     "AgentOps",
     "AnalysisOps",
     "BrowseOps",
+    "ExportOps",
     "LibraryOps",
     "MaintenanceOps",
     "ModelOps",

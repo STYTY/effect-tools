@@ -170,6 +170,14 @@ class BrowseOps:
         allowed = set(self.db.document_ids_in_collections(self.db.collection_subtree_ids(int(collection_id))))
         return [document for document in documents if document.id in allowed]
 
+    def _scoped_document_ids(self, collection_id: object) -> list[int]:
+        """The same scope as :meth:`_scoped_documents`, as ids only.
+
+        The Markdown export walks documents through their collections rather than through the flat
+        list, so it cannot reuse the summaries and needs the ids alone.
+        """
+        return [int(document.id) for document in self._scoped_documents(collection_id)]
+
     # ------------------------------------------------------------------ knowledge tree
 
     @op("knowledge_tree")

@@ -44,6 +44,7 @@ from knowledge_base.ui.suggestions import SuggestionsMixin
 from knowledge_base.ui.tasks import TaskMixin
 from knowledge_base.ui.theme import ThemeMixin
 from knowledge_base.ui.treeview import KnowledgeTreeMixin
+from knowledge_base.ui.export_dialog import ExportMixin
 
 #: The narrowest and widest a window may open at. The floor is the documented minimum size; the
 #: ceiling stops the initial window from being a wall on a very large canvas, because past ~2200 px
@@ -74,6 +75,7 @@ class KnowledgeBaseWindow(
     HelpMixin,
     SettingsMixin,
     KnowledgeTreeMixin,
+    ExportMixin,
     QMainWindow,
 ):
     """The knowledge base window."""
@@ -777,6 +779,9 @@ class KnowledgeBaseWindow(
             "apply_suggestions": self._finish_apply_suggestions,
             "list_proposals": self._finish_proposals,
             "knowledge_tree": self._finish_knowledge_tree,
+            # The Markdown export reports its own file; the handler turns the counts into a report
+            # with an openable path rather than a bare number.
+            "kb_export": self._finish_kb_export,
             # The watch folder's own settings and its manual digest. Every reply carries the full
             # scanner status, so one handler fills both the settings panel and the status line.
             "set_watch_folder": self._finish_watch_folder,

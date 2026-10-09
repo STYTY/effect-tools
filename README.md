@@ -170,6 +170,16 @@ The two library-wide shapes are why this is not just a file outline: a value fou
 
 Everything renders through the same Markdown pipeline the documents use, so the tree is searchable with `Ctrl+F` and copyable, and `knowledge_tree` never touches the model — it can be opened while an import or an analysis is running. The topic values come from 智能梳理, so the library-wide views are empty until that has run at least once; the empty state says so and names the button.
 
+### Export as one organised Markdown file (导出整理稿)
+
+The tree answers "what is in this library?" on screen; `kb_export` (the toolbar's **导出整理稿** button) answers it on paper — one file with a table of contents, an aggregate summary, and every document placed under the section its organisation gives it.
+
+Three organisation schemes: **按归档分类** (the default — the collections become the sections, with nested collections reading as `父 / 子`), **按来源目录**, or **不分组** (a flat list). Scope is the whole library or one collection subtree. The summary, the table of contents and the per-document source path are each switchable; the path switch exists so an export can be handed to someone outside without leaking internal layout.
+
+The heading hierarchy is the part that needed care. Two levels are reserved — `#` for a section, `##` for a document — so a document's own headings are **normalised** so that the shallowest one lands on `###`. Normalised rather than simply pushed down: a document written entirely in `##` has to move *less* than one starting at `#`, and one starting at `###` has to move *up*, or its own title ends up beside the export's entry for it and the file reads as two documents. `#` inside a fenced code block is a shell comment, not a heading, and is left alone.
+
+Also: a document whose source file has been deleted still exists in the index, so its section says `⚠ 内容缺失` and the reply names the path — an export that quietly omits three documents is worse than one that admits it. And with no 智能梳理 run yet the 知识汇总 section still appears, explaining that there is nothing to aggregate rather than vanishing.
+
 ## Build from source
 
 Two scripts, both wrappers around PyInstaller and NSIS. They derive every path from their own location, so they run from any checkout.

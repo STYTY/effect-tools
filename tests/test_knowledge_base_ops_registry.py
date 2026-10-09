@@ -41,6 +41,10 @@ from knowledge_base.service import BackendService  # noqa: E402
 #: ``set_watch`` siblings only touch two ``meta`` rows, so they stay light and remain answerable
 #: while a scan is in flight. ``watch_ingest`` is the watch folder's own pass (the「立即消化」button)
 #: and is heavy for the same reason: it converts and imports whatever was dropped.
+#: ``kb_export`` is heavy because it reads every document from disk and builds a string proportional
+#: to the whole library. That is unbounded work - exactly what the worker's heavy thread, the
+#: progress bar and the cancel button exist for - so it must never run on the light loop that keeps
+#: the reading pane responsive.
 EXPECTED_HEAVY = {
     "load_model",
     "import",
@@ -54,6 +58,7 @@ EXPECTED_HEAVY = {
     "export_model_pack",
     "watch_scan",
     "watch_ingest",
+    "kb_export",
 }
 
 

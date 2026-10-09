@@ -35,6 +35,7 @@ from knowledge_base.ops import (
     AgentOps,
     AnalysisOps,
     BrowseOps,
+    ExportOps,
     LibraryOps,
     MaintenanceOps,
     ModelOps,
@@ -54,7 +55,15 @@ def _noop(done: int, total: int, text: str) -> None:  # pragma: no cover - trivi
 
 
 class BackendService(
-    LibraryOps, BrowseOps, AnalysisOps, AgentOps, ModelOps, MaintenanceOps, ReviewOps, WatchOps
+    LibraryOps,
+    BrowseOps,
+    AnalysisOps,
+    AgentOps,
+    ModelOps,
+    MaintenanceOps,
+    ReviewOps,
+    WatchOps,
+    ExportOps,
 ):
     """Owns the database connection, the embedding model and the import pipeline."""
 
