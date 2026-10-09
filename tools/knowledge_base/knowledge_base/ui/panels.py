@@ -561,14 +561,16 @@ class PanelsMixin:
         )
         row.addWidget(self.proposal_button)
         self.buttons.append(self.proposal_button)
-        # 知识树: one button that walks the three views, because the label carries the current mode.
-        # Three separate buttons would push 刷新 off the row and make the reader answer "which view
-        # am I in?" by reading three labels instead of one.
+        # 知识树: a menu, not a cycle button. Five shapes cannot be walked by clicking and reading
+        # the label each time, and the menu lets the two library-wide views sit in their own group -
+        # which is the distinction that was missing.
         self.tree_button = QPushButton(f"知识树：{TREE_MODE_LABELS[0][1]}")
-        self.tree_button.clicked.connect(self._cycle_knowledge_tree)
+        self.tree_button.clicked.connect(self._show_tree_menu)
         self.tree_button.setToolTip(
-            "把整库显示成树：按标题层级（每篇的 H1/H2/H3 大纲）、按目录结构（内容在磁盘上的归属）、"
-            "按梳理结果（智能梳理抽取出的维度与取值）。点一次换一种视图。"
+            "把知识显示成树，两种粒度：\n"
+            "· 全库视角：按知识主题（同一主题横跨多篇时只出现一次）、按归档分类\n"
+            "· 单篇视角：按标题层级、按目录结构、按梳理结果\n"
+            "点按钮选择视图。"
         )
         row.addWidget(self.tree_button)
         self.buttons.append(self.tree_button)

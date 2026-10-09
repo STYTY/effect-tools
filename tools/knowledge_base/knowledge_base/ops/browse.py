@@ -174,23 +174,39 @@ class BrowseOps:
 
     @op("knowledge_tree")
     def _op_knowledge_tree(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
-        """The library as a tree, in one of three shapes.
+        """The library as a tree, in one of five shapes.
 
-        * ``headings``  - source → document → heading path (H1/H2/H3), from the stored
-          ``heading_path`` of every chunk. This is the document outline the reader expects.
+        Two of them are **library-wide**, and they answer questions the per-document shapes cannot:
+
+        * ``topics``      - dimension → value (sorted by how many documents carry it) → documents.
+          The document stops being an obligatory middle layer, so "what is this library about?"
+          becomes answerable, and a value found in twelve documents is *one* node instead of twelve
+          scattered under twelve documents.
+        * ``collections`` - collection → document → dimension → value. Aligned with the left-hand
+          category tree, so "what has accumulated under this category?" is answerable.
+
+        The other three are per-document views:
+
+        * ``headings``  - source → document → heading path (H1/H2/H3), the document outline.
         * ``folders``   - source → the directories the files actually live in.
-        * ``analysis``  - source → document → facet dimension → value, i.e. what 智能梳理 produced.
-          This is the view that makes an analysis run visible: with no facets extracted yet the
-          tree says so instead of looking empty for no reason.
+        * ``analysis``  - source → document → facet dimension → value.
 
         Light on purpose: it reads already-indexed rows and never touches the model, so it is safe
         to call while a heavy job runs.
         """
-        mode = str(args.get("mode") or "headings")
-        if mode not in ("headings", "folders", "analysis"):
+        mode = str(args.get("mode") or "topics")
+        if mode not in ("topics", "collections", "headings", "folders", "analysis"):
             raise ValueError(f"未知的知识树模式：{mode}")
         scope = args.get("collection_id")
         limit = int(args.get("limit") or 2000)
+        #: A value carried by a single document is noise in a library-wide view; it is counted but
+        #: not expanded unless the caller asks for it.
+        min_docs = max(int(args.get("min_docs") or 1), 1)
+
+        if mode == "topics":
+            return self._tree_topics(scope, limit, min_docs, cancel)
+        if mode == "collections":
+            return self._tree_collections(scope, limit, cancel)
 
         documents = self._scoped_documents(scope)[:limit]
         sources = {source.id: source for source in self.db.list_sources()}
@@ -244,6 +260,158 @@ class BrowseOps:
             "nodes": total_nodes,
             "mode_label": _ROOT_LABELS[mode],
         }
+
+    def _tree_topics(self, scope, limit: int, min_docs: int, cancel) -> dict:
+        """The whole library as 维度 → 取值 → 文档.
+
+        This is the view that treats a set of documents as one body of knowledge rather than as a
+        list of files: the same value found in twelve documents is one node with ``docs=12``, and
+        the documents are leaves under it.
+        """
+        collection_ids = self._collection_scope(scope)
+        rows = self.db.facets_across_documents(collection_ids=collection_ids, limit=limit)
+
+        by_dimension: dict[str, list[dict]] = {}
+        singletons = 0
+        for row in rows:
+            if cancel.is_set():
+                return {"mode": "topics", "root": None, "cancelled": True}
+            dimension = str(row["dimension"] or "其他")
+            docs = int(row["docs"] or 0)
+            if docs < min_docs:
+                singletons += 1
+                continue
+            documents = self.db.documents_for_facet(
+                dimension, str(row["value"]), collection_ids=collection_ids, limit=50
+            )
+            by_dimension.setdefault(dimension, []).append({
+                "id": f"t:{dimension}:{row['value']}",
+                "label": str(row["value"]),
+                "kind": "value",
+                "count": docs,
+                "score": round(float(row["score"] or 0.0), 3),
+                "children": [
+                    {
+                        "id": f"doc:{item['id']}",
+                        "label": str(item["title"] or Path(str(item["rel_path"])).name),
+                        "kind": "document",
+                        "count": 1,
+                        "doc_id": int(item["id"]),
+                        "children": [],
+                    }
+                    for item in documents
+                ],
+            })
+
+        dimensions = [
+            {
+                "id": f"d:{dimension}",
+                "label": dimension,
+                "kind": "dimension",
+                "count": len(values),
+                "children": values,
+            }
+            for dimension, values in sorted(
+                by_dimension.items(), key=lambda kv: (-len(kv[1]), kv[0])
+            )
+        ]
+        total_values = sum(int(node["count"]) for node in dimensions)
+        total_docs = len(self._scoped_documents(scope))
+        root = {
+            "id": "root",
+            "label": _ROOT_LABELS["topics"],
+            "kind": "root",
+            "count": total_docs,
+            "children": dimensions,
+        }
+        return {
+            "mode": "topics",
+            "root": root,
+            "documents": total_docs,
+            "nodes": _count_nodes(root),
+            "values": total_values,
+            # Reported rather than silently dropped: "why is my word not here?" has an answer.
+            "hidden_singletons": singletons,
+            "mode_label": _ROOT_LABELS["topics"],
+        }
+
+    def _tree_collections(self, scope, limit: int, cancel) -> dict:
+        """The library as 分类 → 文档 → 维度 → 取值, aligned with the left-hand tree."""
+        collections = self.db.list_collections()
+        wanted = self._collection_scope(scope)
+        if wanted:
+            allowed = set(wanted)
+            collections = [item for item in collections if int(item.id) in allowed]
+
+        children: list[dict] = []
+        for collection in collections:
+            if cancel.is_set():
+                return {"mode": "collections", "root": None, "cancelled": True}
+            ids = self.db.document_ids_in_collections(
+                self.db.collection_subtree_ids(int(collection.id))
+            )
+            if not ids:
+                continue
+            documents = self.db.documents_by_ids(ids)
+            document_nodes = []
+            for summary in documents[:limit]:
+                document_nodes.append({
+                    "id": f"doc:{summary.id}",
+                    "label": summary.title or Path(summary.rel_path).name,
+                    "kind": "document",
+                    "count": summary.chunk_count,
+                    "doc_id": int(summary.id),
+                    "children": self._dimension_nodes_for_document(int(summary.id)),
+                })
+            children.append({
+                "id": f"col:{collection.id}",
+                "label": str(collection.name),
+                "kind": "collection",
+                "count": len(document_nodes),
+                "collection_id": int(collection.id),
+                "children": document_nodes,
+            })
+
+        root = {
+            "id": "root",
+            "label": _ROOT_LABELS["collections"],
+            "kind": "root",
+            "count": sum(int(node["count"]) for node in children),
+            "children": children,
+        }
+        return {
+            "mode": "collections",
+            "root": root,
+            "documents": int(root["count"]),
+            "nodes": _count_nodes(root),
+            "mode_label": _ROOT_LABELS["collections"],
+        }
+
+    def _dimension_nodes_for_document(self, document_id: int) -> list[dict]:
+        """The same dimension → value shape the per-document tree uses, so both render alike."""
+        rows = self.db.facets_for_document(document_id)
+        by_dimension: dict[str, list[dict]] = {}
+        for row in rows:
+            dimension = str(row["dimension"] or "其他")
+            by_dimension.setdefault(dimension, []).append({
+                "id": f"x:{document_id}:{dimension}:{row['value']}",
+                "label": str(row["value"]),
+                "kind": "facet",
+                "count": 1,
+                "score": round(float(row["score"] or 0.0), 3),
+                "chunk_id": row["chunk_id"],
+                "children": [],
+            })
+        return [
+            {
+                "id": f"d:{document_id}:{dimension}",
+                "label": dimension,
+                "kind": "dimension",
+                "count": len(values),
+                "children": values,
+            }
+            for dimension, values in sorted(by_dimension.items())
+        ]
 
     def _heading_children(self, chunks) -> list[dict]:
         """Build a heading hierarchy from ``chunk.heading_path`` values.
@@ -312,6 +480,8 @@ class BrowseOps:
 
 #: What the tree root is called in each mode - the UI shows this verbatim.
 _ROOT_LABELS = {
+    "topics": "按知识主题（全库）",
+    "collections": "按归档分类",
     "headings": "按标题层级",
     "folders": "按目录结构",
     "analysis": "按梳理结果",

@@ -777,6 +777,10 @@ class KnowledgeBaseWindow(
             "apply_suggestions": self._finish_apply_suggestions,
             "list_proposals": self._finish_proposals,
             "knowledge_tree": self._finish_knowledge_tree,
+            # The watch folder's own settings and its manual digest. Every reply carries the full
+            # scanner status, so one handler fills both the settings panel and the status line.
+            "set_watch_folder": self._finish_watch_folder,
+            "watch_ingest": self._finish_watch_folder,
             "proposal_counts": self._finish_proposal_counts,
             "accept_proposals": self._finish_accept_proposals,
             "reject_proposals": self._finish_reject_proposals,
@@ -991,6 +995,26 @@ class KnowledgeBaseWindow(
         if getattr(self, "agent_command", None) is not None and data.get("command") is not None:
             self.agent_command.setText(str(data.get("command") or ""))
 
+    def _finish_watch_folder(self, _purpose: str, _rid: int, data: object) -> None:
+        """A watch-folder reply: report what the pass did, then refresh the panel."""
+        payload = data if isinstance(data, dict) else {}
+        self._render_watch_folder(payload)
+        ingested = int(payload.get("ingested") or 0)
+        archived = int(payload.get("ingest_archived") or 0)
+        errors = int(payload.get("ingest_errors") or 0)
+        if ingested:
+            message = f"已消化 {ingested} 个文件"
+            if archived:
+                message += f"，归档 {archived} 个"
+            if errors:
+                message += f"，{errors} 个失败"
+            self.statusBar().showMessage(message, 8000)
+            self.refresh_all()
+        elif errors:
+            self.statusBar().showMessage("投递文件夹处理失败，详情见设置。", 8000)
+        else:
+            self.statusBar().showMessage("投递文件夹没有待消化的文件。", 6000)
+
     def _finish_seed_counts(self, _purpose: str, _rid: int, data: object) -> None:
         self._render_seed_counts(data if isinstance(data, dict) else {})
 
@@ -1008,6 +1032,107 @@ class KnowledgeBaseWindow(
 
     def _finish_collection_write(self, _purpose: str, _rid: int, _data: object) -> None:
         self.refresh_all()
+
+    # ------------------------------------------------- watch folder / agent queue paths
+
+    def _render_watch_folder(self, payload: dict) -> None:
+        """Fill the settings panel's watch-folder controls from a scanner reply.
+
+        Called for every ``watch_status``/``set_watch``/``watch_ingest`` reply, so the panel shows
+        the *effective* state - including a pass that just digested something.
+        """
+        dialog = self.settings_dialog
+        if dialog is None:
+            return
+        dialog.apply_watch_folder(payload if isinstance(payload, dict) else {})
+
+    def configure_watch_folder(self, **changes) -> None:
+        """Persist watch-folder settings.
+
+        Goes to ``set_watch_folder``, not ``set_watch``: there a blank folder means "stop watching",
+        which is how the 清除 button works, whereas ``set_watch`` treats a missing value as "leave it
+        alone".
+        """
+        payload = {"ingest_folder": None, "ingest_extensions": None, "ingest_archive": None}
+        payload.update({key: value for key, value in changes.items() if key in payload})
+        self.run_light("set_watch_folder", **payload)
+
+    def choose_watch_folder(self) -> None:
+        """Ask for a directory and store it. The three subfolders are created on the first pass."""
+        from PySide6.QtWidgets import QFileDialog
+
+        dialog = self.settings_dialog
+        current = ""
+        if dialog is not None:
+            current = dialog.watch_folder_value()
+        chosen = QFileDialog.getExistingDirectory(
+            self, "选择投递文件夹（inbox / documents / processed 会在其中自动创建）", current
+        )
+        if chosen:
+            self.configure_watch_folder(ingest_folder=chosen)
+
+    def clear_watch_folder(self) -> None:
+        self.configure_watch_folder(ingest_folder="")
+
+    def open_watch_folder(self, which: str = "inbox") -> None:
+        """Open the watch folder (or its inbox) in the OS file manager.
+
+        The folder exists to have things dropped into it, so "show me where" is a required action,
+        not a nicety.
+        """
+        from PySide6.QtGui import QDesktopServices
+        from PySide6.QtCore import QUrl
+
+        dialog = self.settings_dialog
+        folder = dialog.watch_folder_value() if dialog is not None else ""
+        if not folder:
+            self.statusBar().showMessage("还没有设置投递文件夹。", 6000)
+            return
+        from pathlib import Path
+
+        target = Path(folder)
+        if which == "inbox":
+            target = target / "inbox"
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.statusBar().showMessage(f"无法创建目录：{exc}", 8000)
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def open_agent_queue_folder(self) -> None:
+        """Open the task queue (the file inbox agents read and write)."""
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        dialog = self.settings_dialog
+        folder = dialog.queue_value_text() if dialog is not None else ""
+        if not folder:
+            self.statusBar().showMessage("后端还没有报告任务队列位置。", 6000)
+            return
+        from pathlib import Path
+
+        target = Path(folder)
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.statusBar().showMessage(f"无法创建目录：{exc}", 8000)
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def choose_agent_queue(self) -> None:
+        """Pick where task packages live. Empty means "use the default again"."""
+        from PySide6.QtWidgets import QFileDialog
+
+        dialog = self.settings_dialog
+        current = dialog.queue_value_text() if dialog is not None else ""
+        chosen = QFileDialog.getExistingDirectory(self, "选择智能体任务队列目录", current)
+        if chosen:
+            self.run_light("set_agent_queue", path=chosen)
+
+    def reset_agent_queue(self) -> None:
+        """Clear the stored path so the environment/default wins again."""
+        self.run_light("set_agent_queue", path="")
 
     def _finish_heavy_result(self, purpose: str, _rid: int, data: object) -> None:
         self._announce_heavy_result(purpose, data)

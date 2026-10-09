@@ -73,7 +73,7 @@ def env(tmp_path: Path) -> Iterator[tuple[BackendService, Path]]:
 def configure(service: BackendService, root: Path, *, extensions=None, archive=None) -> dict:
     return _run(  # type: ignore[return-value]
         service,
-        "set_watch",
+        "set_watch_folder",
         ingest_folder=str(root),
         ingest_extensions=extensions,
         ingest_archive=archive,
@@ -81,6 +81,39 @@ def configure(service: BackendService, root: Path, *, extensions=None, archive=N
 
 
 # ------------------------------------------------------------------ settings
+
+
+def test_the_watch_folder_has_its_own_operation() -> None:
+    """``set_watch`` changes the scanner; this changes the folder.
+
+    They are separate because ``None`` means different things: "leave it alone" for the scanner, and
+    (for the folder) a blank value means "stop watching". Folding them together made 清除 a no-op.
+    """
+    from knowledge_base.ops import HEAVY_OPS, LIGHT_OPS
+
+    assert "set_watch_folder" in LIGHT_OPS
+    assert "set_watch_folder" not in HEAVY_OPS
+    # and the scanner operation no longer accepts the folder arguments
+    import inspect
+
+    from knowledge_base.ops.watch import WatchOps
+
+    parameters = inspect.signature(WatchOps._op_set_watch).parameters
+    assert "args" in parameters
+    source = inspect.getsource(WatchOps._op_set_watch)
+    assert "ingest_folder" not in source, "the folder must not travel with the scanner settings"
+
+
+def test_clearing_the_folder_stops_the_watching(env) -> None:
+    """The regression this operation exists for: a blank folder must actually clear it."""
+    service, root = env
+    configure(service, root)
+    assert service.watcher.status()["ingest_folder"] == str(root)
+
+    cleared = _run(service, "set_watch_folder", ingest_folder="")
+
+    assert cleared["ingest_folder"] == ""
+    assert read_ingest_settings(service.db)["folder"] == ""
 
 
 def test_the_folder_starts_unconfigured(env) -> None:
@@ -146,6 +179,43 @@ def test_a_dropped_markdown_file_becomes_an_indexed_document(env) -> None:
     assert documents[0].rel_path.endswith("switch.md")
 
 
+def test_a_dropped_file_is_filed_into_a_collection(env) -> None:
+    """Without this the document exists but belongs nowhere - invisible in the left-hand tree.
+
+    An ordinary import creates a collection per source; the watch folder has to do the same, or a
+    working feature looks broken because nothing shows up in the category tree.
+    """
+    service, root = env
+    configure(service, root)
+    write(root / INGEST_INBOX / "switch.md", DOC)
+
+    result = service.watcher.ingest_once()
+
+    collection_id = result["ingest_collection"]
+    assert collection_id, "the drops must be filed into a collection"
+    collections = service.db.list_collections()
+    filed = [c for c in collections if int(c.id) == int(collection_id)]
+    assert filed, f"collection {collection_id} is not in {[c.name for c in collections]}"
+    # and the document really is a member of it
+    members = service.db.document_ids_in_collections(service.db.collection_subtree_ids(int(collection_id)))
+    assert [d.id for d in service.db.all_documents()][0] in members
+
+
+def test_the_filing_survives_a_second_pass(env) -> None:
+    """A no-op pass must not create a second collection or move the documents."""
+    service, root = env
+    configure(service, root)
+    write(root / INGEST_INBOX / "switch.md", DOC)
+    first = service.watcher.ingest_once()
+    before = len(service.db.list_collections())
+
+    second = service.watcher.ingest_once()
+
+    assert second["ingested"] == 0
+    assert len(service.db.list_collections()) == before, "no duplicate collection on a no-op pass"
+    assert first["ingest_collection"] is not None
+
+
 def test_the_original_is_archived_so_it_is_never_picked_up_twice(env) -> None:
     service, root = env
     configure(service, root, archive=True)
@@ -197,7 +267,8 @@ def test_archiving_can_be_switched_off(env) -> None:
 def test_an_unconfigured_folder_does_nothing(env) -> None:
     service, _root = env
     result = service.watcher.ingest_once()
-    assert result == {"ingested": 0, "ingest_archived": 0, "ingest_errors": 0}
+    assert result == {"ingested": 0, "ingest_archived": 0, "ingest_errors": 0,
+                      "ingest_collection": None}
 
 
 def test_a_missing_folder_is_reported_not_raised(env, tmp_path: Path) -> None:

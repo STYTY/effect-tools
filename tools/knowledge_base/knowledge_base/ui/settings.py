@@ -154,21 +154,53 @@ class SettingsDialog(QDialog):
 
         self.queue_value = QLabel("-")
         self.queue_value.setWordWrap(True)
+        #: The path the backend is actually using, so 「打开」 knows what to open and 「恢复默认」
+        #: can tell the user when a stored path is overriding the environment.
+        self._queue_path = ""
         export_button = QPushButton("导出任务包")
+        export_button.setToolTip(
+            "把当前范围内的文档写成任务包，交给智能体处理。\n"
+            "每批 8 篇，写出 pending/<任务号>/documents/ 与一份说明用的 README.md。"
+        )
         export_button.clicked.connect(
             lambda: self.window.run_heavy("export_agent_tasks", collection_id=self.window._scope_id)
         )
         collect_button = QPushButton("吸收智能体结果")
+        collect_button.setToolTip(
+            "读取各任务 out/ 下智能体写出的 result.json，合并标签/摘要/实体，\n"
+            "enrich 内容变成「变更提案」等审阅；处理完的任务移到 processed/。\n"
+            "定时扫描开启时，每轮扫描也会自动做这件事。"
+        )
         collect_button.clicked.connect(lambda: self.window.run_heavy("collect_agent_results"))
+        queue_choose = QPushButton("选择目录…")
+        queue_choose.setToolTip("改变任务包存放位置。留空即恢复默认。")
+        queue_choose.clicked.connect(self.window.choose_agent_queue)
+        queue_default = QPushButton("恢复默认")
+        queue_default.setToolTip(
+            "清除已保存的路径，让环境变量 KB_AGENT_QUEUE 或默认位置重新生效。"
+        )
+        queue_default.clicked.connect(self.window.reset_agent_queue)
+        queue_open = QPushButton("打开文件夹")
+        queue_open.setToolTip("用资源管理器打开任务队列，方便把结果放进去或查看已处理的任务。")
+        queue_open.clicked.connect(self.window.open_agent_queue_folder)
         queue_row = QWidget()
         queue_row.setLayout(QHBoxLayout())
         queue_row.layout().setContentsMargins(0, 0, 0, 0)
         queue_row.layout().addWidget(export_button)
         queue_row.layout().addWidget(collect_button)
+        queue_row.layout().addWidget(queue_open)
         queue_row.layout().addStretch()
+
+        queue_path_row = QWidget()
+        queue_path_row.setLayout(QHBoxLayout())
+        queue_path_row.layout().setContentsMargins(0, 0, 0, 0)
+        queue_path_row.layout().addWidget(queue_choose)
+        queue_path_row.layout().addWidget(queue_default)
+        queue_path_row.layout().addStretch()
 
         agent_form.addRow("智能体命令", command_row)
         agent_form.addRow("任务队列", self.queue_value)
+        agent_form.addRow("", queue_path_row)
         agent_form.addRow("", queue_row)
         layout.addWidget(agent_box)
 
@@ -213,6 +245,73 @@ class SettingsDialog(QDialog):
         watch_form.addRow(self.watch_check)
         watch_form.addRow("扫描间隔", self.watch_interval)
         watch_form.addRow("上次扫描", self.watch_value)
+
+        # ---- watch folder (投递文件夹) -----------------------------------
+        # Lives inside 定时扫描 because it *is* the first half of a pass: the same timer digests it,
+        # and the same 立即扫描 button covers it. A separate section would read as a second feature.
+        self.watch_folder = QLineEdit()
+        self.watch_folder.setPlaceholderText("留空＝不启用；例如 D:\\watch")
+        self.watch_folder.setToolTip(
+            "指定一个目录后，往里丢文件就会被自动索引进库：\n"
+            "  inbox\\      ← 你把 .md / .txt / .json 丢这里\n"
+            "  documents\\  ← 程序生成的 Markdown（被索引的就是它）\n"
+            "  processed\\  ← 处理完的原文件搬到这里，避免重复处理\n"
+            "文件一放进去，定时扫描就会消化；也可以点「立即消化」。"
+        )
+        choose_folder = QPushButton("选择…")
+        choose_folder.clicked.connect(self.window.choose_watch_folder)
+        clear_folder = QPushButton("清除")
+        clear_folder.setToolTip("停用投递文件夹（已入库的文档不受影响）。")
+        clear_folder.clicked.connect(self.window.clear_watch_folder)
+        open_folder = QPushButton("打开")
+        open_folder.setToolTip("在资源管理器里打开 inbox 目录，方便往里丢文件。")
+        open_folder.clicked.connect(lambda: self.window.open_watch_folder("inbox"))
+        folder_row = QWidget()
+        folder_row.setLayout(QHBoxLayout())
+        folder_row.layout().setContentsMargins(0, 0, 0, 0)
+        folder_row.layout().addWidget(self.watch_folder, 1)
+        folder_row.layout().addWidget(choose_folder)
+        folder_row.layout().addWidget(open_folder)
+        folder_row.layout().addWidget(clear_folder)
+
+        self.watch_extensions = QLineEdit()
+        self.watch_extensions.setPlaceholderText(".md .markdown .txt .json")
+        self.watch_extensions.setToolTip(
+            "允许被消化的扩展名，空格或逗号分隔。\n"
+            "Markdown 原样入库；.txt 与 .json 会被包成 Markdown 文档"
+            "（JSON 套代码围栏，避免花括号被当成结构）。"
+        )
+        self.watch_archive = QCheckBox("处理后保留原文件到 processed/")
+        self.watch_archive.setToolTip(
+            "勾选：原文件移到 processed/ 留档。\n"
+            "不勾选：原文件在入库后删除。\n"
+            "两种情况原文件都会离开 inbox/ —— 那个移动就是「已处理」的标记。"
+        )
+        self.watch_ingest_value = QLabel("查询中…")
+        self.watch_ingest_value.setWordWrap(True)
+        ingest_now = QPushButton("立即消化")
+        ingest_now.setToolTip("马上处理 inbox 里的文件，不必等下一次定时扫描。")
+        ingest_now.clicked.connect(lambda: self.window.run_heavy("watch_ingest"))
+        ingest_row = QWidget()
+        ingest_row.setLayout(QHBoxLayout())
+        ingest_row.layout().setContentsMargins(0, 0, 0, 0)
+        ingest_row.layout().addWidget(ingest_now)
+        ingest_row.layout().addStretch()
+
+        watch_form.addRow("投递文件夹", folder_row)
+        watch_form.addRow("支持的扩展名", self.watch_extensions)
+        watch_form.addRow("", self.watch_archive)
+        watch_form.addRow("投递状态", self.watch_ingest_value)
+        watch_form.addRow("", ingest_row)
+        # Applying on editingFinished rather than on every keystroke: a half-typed path must not be
+        # written to the database, and a pass must not start against a directory that is not there.
+        self.watch_folder.editingFinished.connect(self._on_watch_folder_changed)
+        self.watch_extensions.editingFinished.connect(self._on_watch_extensions_changed)
+        self.watch_archive.toggled.connect(self._on_watch_archive_changed)
+        #: Guards the three handlers above while the panel is being filled from a reply, so a
+        #: refresh cannot look like a user edit and bounce a write back to the backend.
+        self._filling_watch = False
+
         watch_form.addRow("", watch_row)
         layout.addWidget(watch_box)
 
@@ -338,9 +437,13 @@ class SettingsDialog(QDialog):
 
         Public because it is the one hook the window needs if it wants to push the scanner's report
         straight into an open dialog instead of letting it arrive over the client signal.
+
+        This is the single entry point for scanner replies: the window's ``set_watch_folder`` /
+        ``watch_ingest`` handlers and the client signal both end up here, so the folder controls are
+        filled exactly once per reply.
         """
         self._watch = dict(status or {})
-        self._render_watch()
+        self.apply_watch_folder(self._watch)
 
     def _on_watch_toggled(self, checked: bool) -> None:
         """Persist the switch. The spin box keeps its value, so turning it back on is not a reset."""
@@ -348,6 +451,80 @@ class SettingsDialog(QDialog):
 
     def _on_watch_interval_changed(self, seconds: int) -> None:
         self._request_watch("set_watch", interval=int(seconds))
+
+    # ------------------------------------------------------- watch folder (投递文件夹)
+
+    def _on_watch_folder_changed(self) -> None:
+        if self._filling_watch:
+            return
+        self.window.configure_watch_folder(ingest_folder=self.watch_folder.text().strip())
+
+    def _on_watch_extensions_changed(self) -> None:
+        if self._filling_watch:
+            return
+        self.window.configure_watch_folder(
+            ingest_extensions=self.watch_extensions.text().strip()
+        )
+
+    def _on_watch_archive_changed(self, checked: bool) -> None:
+        if self._filling_watch:
+            return
+        self.window.configure_watch_folder(ingest_archive=bool(checked))
+
+    def watch_folder_value(self) -> str:
+        return self.watch_folder.text().strip()
+
+    def queue_value_text(self) -> str:
+        return self._queue_path
+
+    def apply_watch_folder(self, status: dict) -> None:
+        """Fill the watch-folder controls from a scanner reply.
+
+        Called for every scanner reply the window sees - including the timer's own passes and a
+        manual digest - so the counters below stay live rather than frozen at whatever they were
+        when the dialog opened.
+        """
+        if not status:
+            return
+        self._filling_watch = True
+        try:
+            folder = str(status.get("ingest_folder") or "")
+            if self.watch_folder.text().strip() != folder:
+                self.watch_folder.setText(folder)
+            extensions = status.get("ingest_extensions") or []
+            text = " ".join(str(item) for item in extensions)
+            if self.watch_extensions.text().strip() != text:
+                self.watch_extensions.setText(text)
+            archive = bool(status.get("ingest_archive", True))
+            blocked = self.watch_archive.blockSignals(True)
+            self.watch_archive.setChecked(archive)
+            self.watch_archive.blockSignals(blocked)
+        finally:
+            self._filling_watch = False
+
+        if not folder:
+            self.watch_ingest_value.setText(
+                "未启用。指定一个文件夹后，往里丢文件就会被自动索引进库。"
+            )
+            self._render_watch()
+            return
+
+        ingested = int(status.get("ingested") or 0)
+        archived = int(status.get("ingest_archived") or 0)
+        errors = int(status.get("ingest_errors") or 0)
+        collection = status.get("ingest_collection")
+        if ingested or archived or errors:
+            line = f"上次消化 {ingested} 个文件"
+            if archived:
+                line += f"，归档 {archived} 个"
+            if collection:
+                line += f"，归入分类 #{collection}"
+            if errors:
+                line += f"，失败 {errors} 个"
+        else:
+            line = "已启用，还没有文件被消化"
+        self.watch_ingest_value.setText(f"{line}\n目录：{folder}")
+        self._render_watch()
 
     def _render_watch(self) -> None:
         """Draw the switch, the interval and the report from the last reply (or say we have none)."""

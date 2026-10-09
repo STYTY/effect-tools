@@ -130,6 +130,14 @@ class TaskMixin:
             lines = list(data.get("summary") or [])
             if data.get("cancelled"):
                 lines.append("（已取消）")
+            # Once the library has something in it, say that a watch folder exists. Measured on a
+            # real user: the feature was implemented, documented, and still invisible, because
+            # nothing in the interface pointed at the setting. A hint here costs one line and
+            # arrives exactly when the user has just finished importing by hand.
+            hint = self._watch_folder_hint()
+            if hint:
+                lines.append("")
+                lines.append(hint)
             report = "\n".join(lines) or "没有需要处理的内容"
             self._show_task_report("增量同步完成", report)
         elif purpose == "load_model":
@@ -152,6 +160,26 @@ class TaskMixin:
             self._show_task_report("向量重建完成", f"已重新生成 {data.get('embedded', 0)} 个向量。")
         elif purpose == "vacuum":
             self._show_task_report("数据库压缩完成", "空间已回收。")
+
+    def _watch_folder_hint(self) -> str:
+        """One line pointing at the watch folder, or "" once it is configured.
+
+        Silence once configured is deliberate: a hint that keeps appearing after you have acted on
+        it is noise, not help.
+        """
+        dialog = getattr(self, "settings_dialog", None)
+        configured = ""
+        if dialog is not None and hasattr(dialog, "watch_folder_value"):
+            configured = dialog.watch_folder_value()
+        if configured:
+            return ""
+        watch = getattr(self, "_watch", None) or {}
+        if str(watch.get("ingest_folder") or "").strip():
+            return ""
+        return (
+            "提示：设置 → 定时扫描 → 投递文件夹 可以指定一个目录，"
+            "之后往里面丢文件就会自动索引进库（智能体也可以直接往里写）。"
+        )
 
     def _show_task_report(self, title: str, report: str) -> None:
         self._last_report = f"{title}\n{'-' * 30}\n{report}"

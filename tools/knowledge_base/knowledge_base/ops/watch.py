@@ -40,6 +40,21 @@ class WatchOps:
         return self.watcher.configure(
             enabled=args.get("enabled"),
             interval=args.get("interval"),
+        )
+
+    @op("set_watch_folder")
+    def _op_set_watch_folder(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        """``{ingest_folder?, ingest_extensions?, ingest_archive?}`` -> the new status.
+
+        Separate from ``set_watch`` on purpose. That operation changes the *scanner* (its switch and
+        its interval), where ``None`` means "leave it alone"; here a **blank folder means "stop
+        watching"**, and an extension list arrives as the raw text the user typed. Folding the two
+        together is how "clear the folder" silently turns into a no-op.
+
+        ``ingest_extensions`` accepts a string ("'.md .txt'"), an iterable, or ``None``; the parsing
+        lives in :func:`knowledge_base.watch.parse_ingest_extensions`.
+        """
+        return self.watcher.configure(
             ingest_folder=args.get("ingest_folder"),
             ingest_extensions=args.get("ingest_extensions"),
             ingest_archive=args.get("ingest_archive"),

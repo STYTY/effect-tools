@@ -1316,6 +1316,87 @@ class Database:
             (int(doc_id), int(limit)),
         )
 
+    def facets_across_documents(
+        self,
+        *,
+        collection_ids: list[int] | None = None,
+        limit: int = 4000,
+    ) -> list[sqlite3.Row]:
+        """Every extracted value with how many documents it appears in, library-wide.
+
+        This is what a tree of *the library* needs and :meth:`facets_for_document` cannot give: the
+        same value found in twelve documents must be one node carrying ``docs=12``, not twelve nodes
+        scattered under twelve documents. ``value`` is returned so a caller can expand it into the
+        documents that carry it; ``score`` is the best score any of them gave it.
+        """
+        scope = [int(item) for item in (collection_ids or [])]
+        if scope:
+            placeholders = ",".join("?" for _ in scope)
+            sql = f"""
+                SELECT f.dimension,
+                       f.value,
+                       COUNT(DISTINCT f.doc_id) AS docs,
+                       MAX(f.score)             AS score
+                  FROM chunk_facets f
+                  JOIN documents d ON d.id = f.doc_id AND d.status = 'active'
+                 WHERE f.doc_id IN (
+                       SELECT document_id FROM document_collections
+                        WHERE collection_id IN ({placeholders}))
+                 GROUP BY f.dimension, f.value
+                 ORDER BY docs DESC, score DESC, f.value
+                 LIMIT ?
+            """
+            params: tuple = tuple(scope) + (int(limit),)
+        else:
+            sql = """
+                SELECT f.dimension,
+                       f.value,
+                       COUNT(DISTINCT f.doc_id) AS docs,
+                       MAX(f.score)             AS score
+                  FROM chunk_facets f
+                  JOIN documents d ON d.id = f.doc_id AND d.status = 'active'
+                 GROUP BY f.dimension, f.value
+                 ORDER BY docs DESC, score DESC, f.value
+                 LIMIT ?
+            """
+            params = (int(limit),)
+        return self.query(sql, params)
+
+    def documents_for_facet(
+        self,
+        dimension: str,
+        value: str,
+        *,
+        collection_ids: list[int] | None = None,
+        limit: int = 100,
+    ) -> list[sqlite3.Row]:
+        """Which documents carry one value - the expand step under a library-wide node."""
+        scope = [int(item) for item in (collection_ids or [])]
+        if scope:
+            placeholders = ",".join("?" for _ in scope)
+            sql = f"""
+                SELECT d.id, d.title, d.rel_path, MAX(f.score) AS score
+                  FROM chunk_facets f JOIN documents d ON d.id = f.doc_id
+                 WHERE f.dimension = ? AND f.value = ? AND d.status = 'active'
+                   AND d.id IN (
+                       SELECT document_id FROM document_collections
+                        WHERE collection_id IN ({placeholders}))
+                 GROUP BY d.id
+                 ORDER BY score DESC, d.title
+                 LIMIT ?
+            """
+            params = (str(dimension), str(value)) + tuple(scope) + (int(limit),)
+        else:
+            sql = """
+                SELECT d.id, d.title, d.rel_path, MAX(f.score) AS score
+                  FROM chunk_facets f JOIN documents d ON d.id = f.doc_id
+                 WHERE f.dimension = ? AND f.value = ? AND d.status = 'active'
+                 GROUP BY d.id
+                 ORDER BY score DESC, d.title
+                 LIMIT ?
+            """
+            params = (str(dimension), str(value), int(limit))
+        return self.query(sql, params)
     def facet_dimension_counts(self) -> list[tuple[str, int, int]]:
         """``(dimension, distinct values, documents)`` for the browsable dimension list."""
         rows = self.query(

@@ -243,3 +243,132 @@ def test_the_limit_caps_the_document_count(env) -> None:
     service, _docs = env
     result = _run(service, "knowledge_tree", mode="headings", limit=1)
     assert result["documents"] == 1
+
+
+# ------------------------------------------------------------------ library-wide: topics
+
+
+def _topics(service, **args) -> dict:
+    return _run(service, "knowledge_tree", mode="topics", **args)
+
+
+def test_topics_is_the_default_view(env) -> None:
+    """The library-wide view is the useful default; a per-document tree is the special case."""
+    service, _docs = env
+    result = _run(service, "knowledge_tree")
+    assert result["mode"] == "topics"
+    assert "全库" in result["root"]["label"]
+
+
+def test_topics_groups_one_value_across_documents_into_a_single_node(env) -> None:
+    """The point of the view: a value in two documents is ONE node carrying docs=2.
+
+    The per-document shapes repeat it once per document, which is why a library of six files still
+    looked like six separate trees.
+    """
+    service, _docs = env
+    _run(service, "analyze", limit=24, use_agent=False)
+
+    result = _topics(service)
+    values = [node for dim in result["root"]["children"] for node in dim["children"]]
+    assert values, "no values in the topics tree"
+
+    for node in values:
+        assert node["kind"] == "value", node
+        leaves = node["children"]
+        assert leaves, f"{node['label']} carries no document"
+        for leaf in leaves:
+            assert leaf["kind"] == "document"
+            assert "doc_id" in leaf, "a leaf must be openable"
+
+
+def test_topics_counts_match_the_documents_listed(env) -> None:
+    """``docs`` is the number of leaves, so the tree cannot contradict itself."""
+    service, _docs = env
+    _run(service, "analyze", limit=24, use_agent=False)
+
+    result = _topics(service)
+    for dim in result["root"]["children"]:
+        for node in dim["children"]:
+            assert int(node["count"]) == len(node["children"]), (
+                f"{node['label']}: says {node['count']} documents, lists {len(node['children'])}"
+            )
+
+
+def test_topics_sorts_the_most_shared_value_first(env) -> None:
+    """A library-wide view is read top-down, so the shared values must come first."""
+    service, _docs = env
+    _run(service, "analyze", limit=24, use_agent=False)
+
+    result = _topics(service)
+    for dim in result["root"]["children"]:
+        counts = [int(node["count"]) for node in dim["children"]]
+        assert counts == sorted(counts, reverse=True), f"{dim['label']} is not sorted: {counts}"
+
+
+def test_topics_reports_how_many_singletons_it_hid(env) -> None:
+    """``min_docs=2`` hides the long tail, and the count is reported rather than silent."""
+    service, _docs = env
+    _run(service, "analyze", limit=24, use_agent=False)
+
+    everything = _topics(service, min_docs=1)
+    shared = _topics(service, min_docs=2)
+
+    total_all = sum(len(dim["children"]) for dim in everything["root"]["children"])
+    total_shared = sum(len(dim["children"]) for dim in shared["root"]["children"])
+    assert total_shared + int(shared["hidden_singletons"]) == total_all, (
+        "every hidden value must be accounted for"
+    )
+    for dim in shared["root"]["children"]:
+        for node in dim["children"]:
+            assert int(node["count"]) >= 2
+
+
+def test_topics_on_an_unanalysed_library_is_empty_but_valid(env) -> None:
+    service, _docs = env
+    result = _topics(service)
+    assert result["root"]["children"] == []
+    assert result["documents"] == 2
+    assert result["nodes"] >= 1
+
+
+# ------------------------------------------------------------------ library-wide: collections
+
+
+def test_collections_aligns_with_the_category_tree(env) -> None:
+    """This view answers "what is under this category", so its top level *is* the categories."""
+    service, _docs = env
+    names = [c.name for c in service.db.list_collections()]
+    assert names, "the import created source collections"
+
+    result = _run(service, "knowledge_tree", mode="collections")
+    assert result["mode"] == "collections"
+    labels = [node["label"] for node in result["root"]["children"]]
+    assert labels, result
+    for label in labels:
+        assert label in names, f"{label!r} is not a collection: {names}"
+
+
+def test_collections_nests_documents_then_dimensions(env) -> None:
+    service, _docs = env
+    _run(service, "analyze", limit=24, use_agent=False)
+
+    result = _run(service, "knowledge_tree", mode="collections")
+    collection = result["root"]["children"][0]
+    assert collection["kind"] == "collection"
+    assert collection["children"], "the collection lists no documents"
+    document = collection["children"][0]
+    assert document["kind"] == "document"
+    assert "doc_id" in document
+    if document["children"]:
+        assert document["children"][0]["kind"] == "dimension"
+
+
+def test_collections_scope_narrows_to_one_category(env) -> None:
+    service, _docs = env
+    collections = _run(service, "list_collections")
+    collection_id = collections[0]["id"]
+
+    result = _run(service, "knowledge_tree", mode="collections", collection_id=collection_id)
+    labels = [node["label"] for node in result["root"]["children"]]
+    assert len(labels) == 1, labels

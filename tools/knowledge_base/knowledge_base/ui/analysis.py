@@ -92,13 +92,30 @@ class AnalysisMixin:
         return "\n".join(lines)
 
     def _render_queue(self, payload: dict) -> None:
-        """Show the agent task queue in the settings dialog."""
-        if getattr(self, "queue_value", None) is None:
+        """Show the agent task queue in the settings dialog.
+
+        The label lives on the *dialog*, and the window happens to carry an attribute of the same
+        name, so the guard has to look at the dialog explicitly: ``getattr(self, "queue_value")``
+        passed on the window and this method then updated a label nobody could see, leaving the
+        dialog showing its "查询中…"/"-" placeholder forever.
+        """
+        dialog = getattr(self, "settings_dialog", None)
+        label = getattr(dialog, "queue_value", None)
+        if label is None:
             return
         pending = int(payload.get("pending_count") or 0)
         ready = int(payload.get("ready_count") or 0)
-        self.queue_value.setText(
-            f"{payload.get('root')}\n待处理 {pending} 个任务，其中 {ready} 个已写好结果"
+        root = str(payload.get("root") or "")
+        # Remember the effective path: 「打开文件夹」 has to open where the tasks actually are, and
+        # the user should be able to see whether a stored path is overriding the environment.
+        if getattr(dialog, "_queue_path", None) is not None:
+            dialog._queue_path = root
+        configured = payload.get("configured")
+        origin = ""
+        if configured is not None:
+            origin = "（已自定义）" if str(configured).strip() else "（默认位置）"
+        label.setText(
+            f"{root}{origin}\n待处理 {pending} 个任务，其中 {ready} 个已写好结果"
             + ("" if ready else "（把结果写到任务的 out/result.json 后点「吸收智能体结果」）")
         )
 

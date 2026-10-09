@@ -129,6 +129,8 @@ STATUS_KEYS: tuple[str, ...] = (
     "ingested",
     "ingest_archived",
     "ingest_errors",
+    #: Which collection the drops were filed into, so the UI can say where they went.
+    "ingest_collection",
 )
 
 
@@ -361,6 +363,7 @@ class Watcher:
             "ingested": 0,
             "ingest_archived": 0,
             "ingest_errors": 0,
+            "ingest_collection": None,
             "seconds": 0.0,
         }
 
@@ -393,6 +396,7 @@ class Watcher:
             "ingested": self._last.get("ingested", 0),
             "ingest_archived": self._last.get("ingest_archived", 0),
             "ingest_errors": self._last.get("ingest_errors", 0),
+            "ingest_collection": self._last.get("ingest_collection"),
         }
 
     def configure(
@@ -437,7 +441,12 @@ class Watcher:
         second pass changes nothing), sync → the database, then optionally move the original to
         ``processed/`` so it cannot be picked up again.
         """
-        counters: dict[str, object] = {"ingested": 0, "ingest_archived": 0, "ingest_errors": 0}
+        counters: dict[str, object] = {
+            "ingested": 0,
+            "ingest_archived": 0,
+            "ingest_errors": 0,
+            "ingest_collection": None,
+        }
         settings = read_ingest_settings(self.service.db)
         folder_text = settings["folder"]
         if not folder_text:
@@ -487,6 +496,22 @@ class Watcher:
                 counters["added"] = stats.added
                 counters["updated"] = stats.updated
                 counters["skipped_recent"] = stats.skipped
+
+                # Organise the drops the same way an ordinary import does. Without this the
+                # documents exist in the database but belong to no collection, so they never appear
+                # in the left-hand tree and are invisible in every collection-scoped view - which is
+                # exactly how a working feature looks broken.
+                try:
+                    collection_id = self.service.db.auto_collection_for_source(source_id)
+                    document_ids = [
+                        doc.id for doc in self.service.db.documents_for_source(source_id, status="active")
+                    ]
+                    if document_ids:
+                        self.service.db.assign_documents(collection_id, document_ids)
+                        counters["ingest_collection"] = collection_id
+                    self.service.db.commit()
+                except Exception as exc:  # noqa: BLE001 - indexing succeeded; filing is secondary
+                    errors.append(f"投递文档归类失败：{type(exc).__name__}: {exc}")
 
                 # The original always leaves the inbox: that is the "already handled" marker, and
                 # without it a second pass would convert the same drop again under a "-2" name and
@@ -541,6 +566,7 @@ class Watcher:
             "ingested": 0,
             "ingest_archived": 0,
             "ingest_errors": 0,
+            "ingest_collection": None,
         }
 
         # The watch folder runs first: its output is ordinary indexed content, and the re-index half

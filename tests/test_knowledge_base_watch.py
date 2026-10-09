@@ -76,6 +76,7 @@ STATUS_KEYS_SPEC = {
     "ingested",
     "ingest_archived",
     "ingest_errors",
+    "ingest_collection",
 }
 
 DOC = """---

@@ -139,7 +139,7 @@ Locking a chunk records its content hash, and from then on a re-import or an age
 
 ### Watch folder (投递文件夹)
 
-The inbox above is for tasks the app hands *out*. The watch folder is the other direction: point the settings dialog at a directory and anything dropped into it gets indexed without a click.
+The inbox above is for tasks the app hands *out*. The watch folder is the other direction: point it at a directory and anything dropped in gets indexed without a click. It is configured in **设置 → 定时扫描 → 投递文件夹** — that is the only entry point — and it is **off until a folder is chosen**.
 
 ```text
 <watch root>/
@@ -151,7 +151,24 @@ The inbox above is for tasks the app hands *out*. The watch folder is the other 
 - The extension list is configurable (default `.md .markdown .txt .json`). Text and JSON are wrapped into a Markdown document — JSON inside a fenced block, so its braces cannot be read as structure.
 - A file whose mtime is younger than ~3 s waits for the next pass, so a half-written drop is never indexed.
 - The periodic scan digests it automatically; `立即消化` (`watch_ingest`) does it on demand instead of waiting for the timer.
-- The original **always leaves `inbox/`** — that move is what marks it handled. With `archive` on it is kept under `processed/`; with `archive` off it is deleted once indexed. Both were chosen over re-ingesting the same drop under a `-2` name and indexing a duplicate.
+- The original **always leaves `inbox/`** — that move is what marks it handled. With `archive` on it is kept under `processed/`; with `archive` off it is deleted once indexed. Both beat re-ingesting the same drop under a `-2` name and indexing a duplicate.
+- Drops are filed into a collection named after the directory, the way an ordinary import does it. Without that step the documents exist but belong to no collection, so nothing shows up in the left-hand tree and a working feature looks broken.
+
+### 知识树 (knowledge tree)
+
+The toolbar's 知识树 button opens a menu of five shapes, in two granularities:
+
+| View | Skeleton | Answers |
+| --- | --- | --- |
+| **按知识主题（全库）** | dimension → value (most-shared first) → documents | "what is this library about?" — the default |
+| **按归档分类** | collection → document → dimension → value | "what has accumulated under this category?" |
+| 按标题层级 | source → document → H1/H2/H3 | a document's outline |
+| 按目录结构 | source → directory → document | where the content lives on disk |
+| 按梳理结果 | source → document → dimension → value | what each document yielded |
+
+The two library-wide shapes are why this is not just a file outline: a value found in twelve documents is **one** node carrying `docs=12` with those documents as its leaves, instead of twelve nodes scattered under twelve files. Values carried by a single document are counted but folded away (`hidden_singletons` reports how many), because one document does not make a theme.
+
+Everything renders through the same Markdown pipeline the documents use, so the tree is searchable with `Ctrl+F` and copyable, and `knowledge_tree` never touches the model — it can be opened while an import or an analysis is running. The topic values come from 智能梳理, so the library-wide views are empty until that has run at least once; the empty state says so and names the button.
 
 ## Build from source
 
@@ -273,7 +290,8 @@ For the EROFS parser, `fsck.erofs.exe` and the Cygwin DLLs are expected in `tool
 - The review gate pairs a locked chunk with an incoming edit by that chunk's stored ordinal when the text was rewritten. A rewrite that also moves the chunk can pair the wrong rows.
 - UI verification screenshots taken on a headless setup render Chinese as boxes: the offscreen Qt platform in that environment has no CJK font.
 - The date extractor reads `CHG-2026-0417` as `2026-04`, because a change number can contain a `YYYY-MM` substring. The path extractor stops at a backtick and does not recognise `%VAR%` prefixes. Both are pinned by tests in `tests/test_knowledge_base_samples.py` and documented in [samples/README.md](samples/README.md) rather than left as surprises.
-- **The knowledge tree and the review-gate improvements are complete on the service side, with tests; the Qt wiring for them is not finished.** `knowledge_tree` (three modes), `lock_at`, `list_locks`'s `details` and the per-proposal `diff` are all implemented and asserted, and the tree already has a view (`ui/treeview.py`, reachable through the toolbar's 知识树 button). What is still missing is the panel-level work: drawing inline lock markers in the reading pane, taking the selection into `lock_at` from the preview widget, and pre-ticking rows in the 变更提案 dialog from the `diff`. Until that lands, the capabilities are reachable through the operations but not through every control a reviewer would look for.
+- The knowledge tree's topic values come from the keyword extractor, which scores **consecutive CJK runs as overlapping bigrams** because the runtime has no segmenter. A term like 增量同步 therefore appears as 增量 and 同步 rather than as one node. Documented rather than hidden: merging adjacent bigrams in the display was rejected because it also merges unrelated pairs (数据 + 据库).
+- **The review-gate's remaining Qt work is still outstanding.** `lock_at`, `list_locks`'s `details` and the per-proposal `diff` are implemented, tested, and reachable (the lock button takes the reading pane's selection; the lock label's tooltip lists what has been reviewed), but two things are not wired: inline lock markers drawn next to each reviewed paragraph, and pre-ticking rows in the 变更提案 dialog from the `diff`.
 
 ## Licensing
 
