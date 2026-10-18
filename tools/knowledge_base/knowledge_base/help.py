@@ -10,6 +10,9 @@ queries, real JSON - because a help page whose examples do not work is worse tha
 
 from __future__ import annotations
 
+import re
+from typing import NamedTuple
+
 #: (section title, Markdown body). Order is the reading order in the help dialog.
 SECTIONS: tuple[tuple[str, str], ...] = (
     (
@@ -93,19 +96,109 @@ cygwin1.dll       → 全文检索就够了（精确词）
         """
 点工具栏 **智能梳理**。它对**新增或改动过的文本块**做两件事（已处理过的块会跳过，所以重复点很快）：
 
+**⓪ 导入后自动梳理**：不必再点 —— 每次导入成功后会自动跑一遍同样的增量梳理
+（实测 1826 个新文本块约 1.4 秒，只处理新增/变化的块）。设置 →「导入后自动梳理」可以关掉它，
+大库一次性导入时不想等就关掉，事后点一次「智能梳理」即可。
+
 **① 多维度抽取**（预览区下方那一行就是）：关键词、日期、版本、路径、URL、邮箱、IP、
 文件体积、百分比、命令、TODO 标记、issue 号、哈希、代码标识符，以及与智能体对接后的
-摘要 / 标签 / 实体。实测 60 篇 120 个块 → **972 条抽取结果、960 个关键词**，5.9 秒。
+摘要 / 标签 / 实体 / **章节主题**。实测 60 篇 120 个块 → **972 条抽取结果、960 个关键词**，5.9 秒。
 
-**② 归档建议**：根据你给分类的**种子文本**，算每篇文档与各分类的相似度，给出建议。
+**② 归档建议**：根据分类的**分类说明**和**种子文本**，算每篇文档与各分类的相似度，给出建议。
 点 **归档建议 (N)** 打开审阅：**默认只勾选分数 ≥0.9 的高置信项**，其余需要你确认后勾上（或点「全选」），
 可以 **全部接受** 或 **接受所选**；一次接受超过 20 条会先确认一次。
 
 > 建议只是建议——**接受之后才会真正归类**，不会背着你改数据库。
-> 建议数是 0 不代表功能坏了：多半是还没有分类写过种子文本，或者还没跑过「智能梳理」。
+> 一个分类**没有种子也能出建议**：右键分类 →「分类说明…」写一句「本类收：部署步骤、回滚流程」即可，
+> 说明和种子一样参与打分。
+> 文档预览里会直接写出结论：`建议分类 · 运维（置信度 0.91）`；
+> 最高分与第二名太接近时，它会明说 **「置信度不足，未给出建议」**，而不是猜一个错的。
 
 ```
 实测：接受 120 条建议后，60 篇文档分别进入「运维手册」和「编码规范」
+     单篇预览底部：建议分类 · 运维手册（置信度 0.93）
+     分差不够时： 建议分类 · 置信度不足，未给出建议（最小分差 0.0300）
+```
+""",
+    ),
+    (
+        "分类说明：没有种子也能给出建议",
+        """
+**分类说明**是一句话，说明这个分类收什么。它和种子文本一样是**原型文本**：
+都会被向量化，再和文档做相似度比较。
+
+> 右键分类 →「分类说明…」
+
+为什么需要它：种子是"举例"，一个新分类往往一条例子都没有，这时归档建议只能空着。
+写一句说明，第一天就能得到像样的建议；之后再加种子会一起参与打分。
+
+```
+示例：分类「运维」还没有任何种子，只写了一句说明：
+  本类收：部署步骤、回滚流程、值班手册、故障排查与应急预案
+→ 点「智能梳理」后，讲「上线与回滚」的文档得到 0.9 以上的建议
+
+分类树上的显示：运维 (3) · 说明        ← 只有说明
+                运维 (3) · 种子2 · 说明  ← 说明和种子都有
+```
+
+- 每个分类只有**一条**说明，再写一次会覆盖旧的
+- 「管理种子…」里说明会标成 **【分类说明】**，可以删除；删掉后它就不再参与打分
+- 说明不替代种子：例子仍然是最准的，说明负责"从 0 到 1"
+""",
+    ),
+    (
+        "章节主题：智能体读懂每个小节",
+        """
+导入一篇长文档时，真正想知道的是「**哪一节在讲什么**」。智能体可以按小节回答，程序把
+一句话主题**存到那一节自己的文本块上**，预览区上方就会按顺序列出来。
+
+- 请求里已经带了小节编号：任务包的 `sections.json` 有每篇文档的 `chunk_id / heading_path / text`
+- 回答里用 `sections` 归属到小节（见「和智能体对接」的格式）；省略它也完全兼容旧格式
+- 文档预览上方显示：`章节主题 · 回滚步骤：先摘流量，再回滚镜像   |   校验：回滚后跑冒烟`
+- 每个小节的分类建议也一起存下来，并参与整篇文档的归档打分
+- 没配置智能体时这一行不出现——本地规则不会假装"读懂了"
+
+```
+示例：sections.json 里的一节
+  {"chunk_id": 41, "heading_path": "网络变更 > 回滚", "text": "1. 摘除新链路 2. 恢复旧路由…"}
+
+智能体回答
+  {"id": 7, "sections": [{"chunk_id": 41, "topic": "回滚步骤与校验点",
+                          "labels": [{"label": "运维", "score": 0.92}]}]}
+→ 预览上方出现：章节主题 · 回滚：回滚步骤与校验点
+```
+""",
+    ),
+    (
+        "智能体队列：发件箱、收件箱、已处理",
+        """
+任务包不是一个看不见的目录：工具栏 **智能体队列** 打开一个界面，三组一目了然。
+
+| 分组 | 里面是什么 | 能做什么 |
+|---|---|---|
+| **发件箱（等待智能体处理）** | 已导出、还没写结果的任务包 | 打开文件夹 / 复制提示词 / 归档（不吸收） |
+| **收件箱（结果已就绪，待吸收）** | 智能体已写好 `out/result.json` | 逐条「吸收结果」，或「全部吸收」 |
+| **已处理（吸收记录）** | 吸收过的任务，带时间 | 追溯"什么时候吸收了什么" |
+
+**吸收只暂存，先看清楚会暂存什么。** 收件箱每一行的「将暂存」列就是预览，例如
+`将暂存：章节主题 12 · 分类建议 7 · 变更提案 1`；鼠标悬停有分项明细。它用的是和真正暂存
+**同一套规则**（未知分类丢弃、小节编号必须属于该文档），所以预览的数字就是「待审核变更」里的条数。
+
+- 吸收**不写**任何抽取或正文：全部条目进入「待审核变更」，逐条（或勾选）接受后才写入
+- 接受一条才写一条；`already_present` 的条目会自动标成「已存在」，不会被重复写入
+- `enrich` 的正文补充仍然走「变更提案」的审阅流程；拒绝的条目会被记住，不会再次提议
+- 「归档」只把任务移到 `processed/`，**不吸收**——"不想要这个结果"和"要应用这个结果"是两件事
+- 智能体提议的**新分类**是一个「新分类」条目：在「待审核变更」里接受后才真正建出来，并把提议它的文档归进去
+- 顶部有队列根目录、「打开目录」「复制路径」「立即扫描」（等于跑一遍定时扫描）
+- 空的时候不是空白框，每组的灰字会告诉你下一步该做什么
+
+```
+示例：智能体队列 → 收件箱（结果已就绪，待吸收） (1)
+   task-20261018-110000-1234   2026-10-18 11:00   3   ← 将暂存：章节主题 9 · 分类建议 5
+   选中它 → 「吸收结果」→ 任务移动到「已处理」，收件箱变空，条目进入「待审核变更」
+   在「待审核变更」里接受后，文档预览才出现章节主题
+
+空状态示例：还没有任务包：导入文档或点「AI 整理」后会出现。
 ```
 """,
     ),
@@ -113,6 +206,7 @@ cygwin1.dll       → 全文检索就够了（精确词）
         "种子：让分类建议变准",
         """
 在**分类上点右键** → 「添加种子文本…」，一行一条。分类建议就是用这些种子与文档做相似度比较得出的。
+同一菜单里的 **「分类说明…」** 是它的轻量替代：一句「本类收：…」，新分类没有种子时也能出建议。
 
 ```
 运维手册 的种子示例：
@@ -124,11 +218,13 @@ cygwin1.dll       → 全文检索就够了（精确词）
 单元测试编写、评审清单与静态检查配置
 ```
 
-每类 **2–5 条**就能跑。分类树上会显示 `运维手册 (60) · 种子2`。
+每类 **2–5 条**就能跑。分类树上会显示 `运维手册 (60) · 种子2`；
+只写了说明、没写种子时显示 `运维手册 (60) · 说明`。
 
 **怎么读分数**：≥0.9 很像；0.7–0.9 可能相关，建议看一眼；<0.5 通常不值得接受。
+分差太小（最高分与第二名太接近）时，程序会直接说「置信度不足，未给出建议」，而不是硬猜。
 
-右键菜单里还有「管理种子…」可以删除，以及「只梳理此范围」只处理该分类子树。
+右键菜单里还有「管理种子…」可以删除种子或说明，以及「只梳理此范围」只处理该分类子树。
 """,
     ),
     (
@@ -144,14 +240,15 @@ cygwin1.dll       → 全文检索就够了（精确词）
 │   ├── README.md          ← 给智能体的指令（写明结果写到哪个绝对路径）
 │   ├── task.json          ← 文档编号列表、候选分类、JSON schema
 │   ├── documents\\12.md    ← 每篇文档一个文件，文件名就是编号
+│   ├── sections.json      ← 每篇文档的小节编号 / 标题路径 / 正文（写 sections 时用）
 │   └── out\\               ← 智能体把 result.json 写这里
 └── processed\\<任务>\\      ← 吸收后自动归档，留作审计
 ```
 
 ### 三步走
 
-1. 设置 → 智能体区 → **导出任务包**（默认每 8 篇一个任务）
-2. 用 OpenCode 打开那个任务目录，说一句：
+1. 设置 → 智能体区 → **导出任务包**（默认每 8 篇一个任务），或打开一篇文档点 **「AI 整理」**
+2. 在「智能体队列 → 发件箱」选中任务 → **「复制提示词」**，粘给 OpenCode 即可
 
 ```
 cd %LOCALAPPDATA%\\effect-tools\\agent-queue\\pending\\task-20261007-120000-1234
@@ -160,7 +257,7 @@ opencode
 #           把结果写到 out/result.json；只写这个 JSON 文件，不要改其它文件
 ```
 
-3. 回到界面点 **吸收智能体结果**
+3. 回到界面，在「智能体队列 → 收件箱」点 **「吸收结果」**（或「全部吸收」）
 
 ### 结果格式
 
@@ -172,7 +269,8 @@ opencode
       "summary": "一句话摘要",
       "tags": ["增量同步", "向量缓存"],
       "entities": [{"label": "版本", "value": "v1.2.0"}],
-      "labels": [{"label": "运维手册", "score": 0.9}]
+      "labels": [{"label": "运维手册", "score": 0.9}],
+      "sections": [{"chunk_id": 41, "topic": "回滚步骤与校验点", "labels": [{"label": "运维手册", "score": 0.88}]}]
     }
   ]
 }
@@ -180,6 +278,9 @@ opencode
 
 - 也可以**逐篇写** `out\\12.json`、`out\\13.json`（两种都收）
 - 填不出来的字段省略即可，不要编造；候选分类**只能从 README 列出的里选**
+- `sections` 里的 `chunk_id` 必须取自 `sections.json`；写错编号的那一节会被丢弃（不会错挂到别的文档）
+- 空库（还没有你自己的分类）时不要硬套「来源」分类，用 `suggested_categories` 自由提议，
+  确认后才建分类
 - 有人想提议**修改/补充正文**时，用 `enrich` 字段（这会变成待审提案，不会直接改写）：
 
 ```json
@@ -195,6 +296,171 @@ opencode
 | 坏 JSON 不吞 | 留在 `pending\\` 并报告原因，修好再点一次 |
 | 幂等 | 吸收后任务移走，重复扫描不会写两遍 |
 | 未知分类丢弃 | 智能体编造的分类名不会进库 |
+""",
+    ),
+    (
+        "本机 HTTP API：智能体直接读库",
+        """
+不想每次导出任务包？打开 **设置 → 智能体访问**，知识库会在本机回环地址上开一个小 HTTP 服务，
+智能体拿令牌就能直接查**实时**数据库，而不是一份导出快照。服务只监听 `127.0.0.1`，
+端口每次启动随机分配，所以**不要写死地址** —— 地址在数据库旁边的 `api.json` 里。
+
+### 1. 地址与令牌
+
+- 地址：`api.json` 的 `url` 字段，例如 `http://127.0.0.1:53194`。默认数据库是
+  `%LOCALAPPDATA%\\effect-tools\\knowledge.db`，说明文件就是同目录的 `api.json`
+- 令牌：在 **设置 → 智能体访问** 点「创建令牌」，选权限（`read` 只读 / `annotate` 批注 /
+  `content` 内容提案）和有效期（1 小时 / 24 小时 / 7 天 / 30 天 / 永不过期）
+- **明文只显示一次**：关掉设置窗口就再也看不到，只能吊销后重建
+- 每个请求都要带 `Authorization: Bearer <token>`；没有、过期或已吊销一律返回 401
+
+读地址（PowerShell）：
+
+```powershell
+$api = Get-Content "$env:LOCALAPPDATA\\effect-tools\\api.json" -Raw | ConvertFrom-Json
+$api.url
+```
+
+同一条命令的一行版（写进 agent 的脚本时常用）：
+
+```bash
+python -c "import json,os;print(json.load(open(os.path.join(os.environ['LOCALAPPDATA'],'effect-tools','api.json'), encoding='utf-8'))['url'])"
+```
+
+> `api.json` 只是提示：程序崩溃后它可能还在。读到 `url` 后先用 `/v1/whoami` 试一下，
+> 连不上就说明 API 没开，按下面的文件收件箱方式处理。
+
+### 2. 用 curl 试一下
+
+在 Git Bash / WSL / cmd 里直接执行；PowerShell 里请写 `curl.exe`，否则 `curl` 是
+`Invoke-WebRequest` 的别名，不认下面的参数。
+
+`whoami` 返回令牌权限、库的计数和 API 版本，用来确认「地址 + 令牌」都对上了：
+
+```bash
+curl -H "Authorization: Bearer $KB_API_TOKEN" "$KB_API_URL/v1/whoami"
+```
+
+搜索（`mode` 可选 `hybrid` / `fts` / `vector`）：
+
+```bash
+curl -H "Authorization: Bearer $KB_API_TOKEN" \\
+  "$KB_API_URL/v1/search?q=回滚&mode=hybrid&limit=5"
+```
+
+不确定端点、鉴权头或写入格式时，让服务自己说明：
+
+```bash
+curl -s -H "Authorization: Bearer $KB_API_TOKEN" \\
+  http://127.0.0.1:<port>/v1/contract | jq .
+```
+
+不确定怎么对接时，先请求 `/v1/contract`：它返回鉴权方式、端点清单、写入格式和一段可直接贴进提示词的 `agent_brief`。
+
+### 3. Python（标准库，不用装依赖）
+
+```python
+import json
+import os
+import urllib.parse
+import urllib.request
+
+query = urllib.parse.urlencode({"q": "回滚", "mode": "hybrid", "limit": 5})
+request = urllib.request.Request(
+    f"{os.environ['KB_API_URL']}/v1/search?{query}",
+    headers={"Authorization": f"Bearer {os.environ['KB_API_TOKEN']}"},
+)
+with urllib.request.urlopen(request, timeout=30) as response:
+    payload = json.load(response)
+
+for hit in payload["hits"]:
+    print(hit["score"], hit["title"], hit["heading_path"])
+```
+
+### 4. 把令牌交给智能体
+
+**令牌是密码。** 拿到它就能读整个库，所以不要写进任务包、README、代码仓库、日志或截图：
+任务包会被复制、转发、归档，令牌会跟着一起泄漏。正确做法是只放进智能体自己的环境变量：
+
+```powershell
+$env:KB_API_URL = (Get-Content "$env:LOCALAPPDATA\\effect-tools\\api.json" -Raw | ConvertFrom-Json).url
+$env:KB_API_TOKEN = "创建令牌时显示的那一串"
+```
+
+请求头长这样（每个请求都要带）：
+
+```http
+GET /v1/whoami HTTP/1.1
+Host: 127.0.0.1:53194
+Authorization: Bearer <token>
+```
+
+- 泄露后立刻去 **设置 → 智能体访问** 的令牌表格点「吊销」，吊销立即生效：同一个令牌的
+  **下一个请求**就会收到 401；到期也会自动失效
+- 轮换：先建新令牌交给智能体，确认能用后再吊销旧的，不要反过来
+- 记不清是哪一份令牌：表格里只显示前缀（前 8 个字符），足够分辨，但无法还原明文
+
+### 5. 只读接口
+
+| 接口 | 返回 |
+|---|---|
+| `GET /v1/whoami` | 令牌权限、版本、库的计数 |
+| `GET /v1/contract` | 自描述：鉴权方式、端点清单、写入格式和 `agent_brief`（加 `?format=markdown` 返回 Markdown） |
+| `GET /v1/taxonomy` | 分类树，含说明、种子数和文档数 |
+| `GET /v1/vocabulary` | 「智能梳理」抽出的维度与取值 |
+| `GET /v1/documents` | 文档列表（分页） |
+| `GET /v1/documents/{id}` | 单篇文档详情 |
+| `GET /v1/documents/{id}/related` | 相关文档 |
+| `GET /v1/search?q=&mode=` | 检索结果，`mode` 取 `hybrid` / `fts` / `vector`，带 `chunk_id` 与摘要 |
+| `GET /v1/facets?dimension=` | 某个维度的取值与文档数 |
+
+### 6. 写入走审阅：先暂存，不直接改库
+
+这一阶段写入接口还没开放：`POST /v1/annotations` 返回 **501**。**任何权限的令牌都不能直接改正文**——
+`content` 能做的也只是「提案」，最终仍要你在「待审核变更」里逐条接受。
+
+```text
+待审核变更 (2)
+  [ ] 章节主题 · 回滚步骤与校验点
+  [ ] 变更提案 · 补充说明：这段命令要先摘流量
+
+接受一条才写一条；不勾选就不会改库。
+```
+
+智能体让程序收下的东西（章节主题、分类建议、变更提案、新分类）**全部先暂存**，
+在「待审核变更」里一条一条接受后才真正写入；拒绝的条目会被记住，不会反复出现。
+
+### 7. 不能发 HTTP 的智能体：还是文件收件箱
+
+有些 agent 只能读写文件。设置 → **导出任务包**，把目录交给它，让它只写一个
+`out\\result.json`；回界面在「智能体队列 → 收件箱」点「吸收结果」，条目同样先进暂存：
+
+```text
+%LOCALAPPDATA%\\effect-tools\\agent-queue\\pending\\task-20261018-120000-1234\\
+  README.md        给智能体的完整说明
+  task.json        机器可读的元数据
+  documents\\12.md  每篇文档一个文件，文件名就是编号
+  sections.json    小节编号 / 标题路径 / 正文
+  out\\result.json  ← 智能体只写这一个文件
+```
+
+```json
+{
+  "documents": [
+    {
+      "id": 12,
+      "summary": "一句话摘要",
+      "tags": ["增量同步", "向量缓存"],
+      "labels": [{"label": "运维手册", "score": 0.9}],
+      "sections": [{"chunk_id": 41, "topic": "回滚步骤与校验点"}]
+    }
+  ]
+}
+```
+
+> 两种接法可以混用：能发 HTTP 的智能体用 API 查实时库，不能的用任务包；
+> 无论哪一种，写回的内容都要经过「待审核变更」。更完整的任务包格式见
+> 「和智能体对接（OpenCode 等）」一节。
 """,
     ),
     (
@@ -285,11 +551,15 @@ opencode
 | 名词 | 一句话解释 |
 |---|---|
 | **种子** | 你给某个分类写的几条示例文本（右键分类 →「添加种子文本…」）。归档建议就是文档与这些示例的相似度比较，没有种子就没有建议。 |
+| **分类说明** | 一句话说明分类收什么（右键分类 →「分类说明…」，如「本类收：部署步骤、回滚流程」）。它和种子一样参与打分，所以新分类没有种子也能出建议。 |
+| **章节主题** | 智能体按小节给出的一句话主题，存在那一节的文本块上，预览区上方按顺序显示。没接智能体时不会出现。 |
+| **智能体队列** | 工具栏「智能体队列」：发件箱（等结果）、收件箱（可吸收，先显示将暂存多少条）、已处理（吸收记录）。 |
 | **抽取维度** | 「智能梳理」从正文里按规则抽出的字段类别：关键词、日期、版本、路径、URL、邮箱、IP、百分比、命令、TODO、issue 号、哈希、代码标识符……预览区下方那行 `抽取维度 · …` 就是它。 |
 | **归档建议** | 系统给出的一条"这篇文档更像哪个分类"的候选，带 0–1 的分数。**只是建议**，你在「归档建议 (N)」里接受之后才会真正归类。 |
+| **置信度不足** | 最高分与第二名太接近，猜一个只会是错的，所以程序明说「置信度不足，未给出建议」，而不是硬给一个分类。 |
 | **变更提案** | 已经「已检阅」的内容被源文件或智能体改动时，不直接覆盖，而是排进「变更提案 (N)」等你逐条对照、接受或拒绝。 |
 | **锁定 / 已检阅** | 预览区点「锁定检阅」把当前文本块标记为已批准，并记下它的内容哈希。之后增量同步不会静默覆盖它，改动会变成变更提案。 |
-| **任务包 / 吸收** | 设置里「导出任务包」把待处理文档写成一批目录交给智能体；智能体把结果放进 `out\\result.json` 后，点「吸收智能体结果」把结果收进库里。 |
+| **任务包 / 吸收** | 设置里「导出任务包」或文档预览的「AI 整理」把待处理文档写成一批目录交给智能体；智能体把结果放进 `out\\result.json` 后，在「智能体队列」里点「吸收结果」收进库里。 |
 | **融合检索** | 同时跑全文（FTS5）与语义（向量）两路检索，再按 RRF 融合排名——精确词和"换了说法"都能命中。 |
 
 ```
@@ -356,6 +626,10 @@ agent 要做的只有一件事：**在 `out\\result.json` 写出一个 JSON**。
         {"label": "版本", "value": "v1.2.0"}
       ],
       "labels": [{"label": "知识库设计", "score": 0.9}],
+      "sections": [
+        {"chunk_id": 41, "topic": "回滚步骤与校验点", "labels": [{"label": "知识库设计", "score": 0.88}]}
+      ],
+      "suggested_categories": [{"name": "运维", "reason": "这一节讲部署与回滚"}],
       "enrich": [{"title": "补充说明", "text": "建议补充进正文的内容……"}]
     }
   ]
@@ -369,7 +643,14 @@ agent 要做的只有一件事：**在 `out\\result.json` 写出一个 JSON**。
 | `tags` | 3–6 个短关键词 | 可省略 |
 | `entities` | 具体事实：系统、版本、文件、日期、人名 | 可省略 |
 | `labels` | 归类，**只能从 README 给出的候选分类里选**，`score` 取 0–1 | 可省略 |
+| `sections` | 按小节的 `chunk_id` 给一句话 `topic` 和 `labels`；编号在 `sections.json` 里 | 可省略，省略＝旧格式 |
+| `suggested_categories` | 自由提议新分类名（`name` + `reason`）；**只记录，不自动建** | 空库时用它代替 `labels` |
 | `enrich` | 提议补充正文；**不会直接改写**，会成为变更提案 | 只写有把握的，不要用它删改原文 |
+
+> **候选分类里不包含「来源」分类。** 导入目录会自动建一个 📂 来源分类（例如 `corpus`），
+> 那是导入记账，不是分类体系。一个刚建好的库如果还没有你自己的分类，README 不会让你
+> "只从这个列表里选"，而是让你用 `suggested_categories` 自由提议；提议只进队列，
+> 等你在「待审核变更」里接受后才真正建出来。
 
 也可以在 `out/` 下按文档编号分别写 `<id>.json`，两种写法程序都接受。
 
@@ -662,6 +943,74 @@ knowledge-base.exe --selftest 报告.json --corpus <语料目录> --db <库文�
 """,
     ),
 )
+
+
+class HelpPart(NamedTuple):
+    """One piece of a section body: either Markdown prose or one fenced snippet."""
+
+    kind: str  # "prose" | "code"
+    text: str
+    language: str = ""
+
+
+#: Opening fence: up to three spaces, then three or more backticks/tildes, then an info string.
+_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+#: Closing fence: the same character, at least as long, with nothing after it.
+_FENCE_CLOSE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+
+
+def section_parts(body: str) -> list[HelpPart]:
+    """Split a section body into prose and fenced-snippet parts.
+
+    The dialog needs the fenced blocks as real widgets (so each can carry its own copy button),
+    while the surrounding text must stay Markdown. Splitting here - next to the data - keeps the
+    help source the single authority for both the rendered text and the copy payload.
+
+    Snippet text is exactly the lines between the fences, joined with ``\\n``: no fences, no
+    re-indentation, and no trailing newline. That is what the copy button puts on the clipboard.
+    """
+    lines = body.splitlines()
+    parts: list[HelpPart] = []
+    prose: list[str] = []
+
+    def flush_prose() -> None:
+        text = "\n".join(prose)
+        prose.clear()
+        if text.strip():
+            parts.append(HelpPart("prose", text))
+
+    index = 0
+    while index < len(lines):
+        opening = _FENCE_OPEN.match(lines[index])
+        if opening is None:
+            prose.append(lines[index])
+            index += 1
+            continue
+        fence = opening.group(1)
+        closing: int | None = None
+        cursor = index + 1
+        while cursor < len(lines):
+            end = _FENCE_CLOSE.match(lines[cursor])
+            if end is not None and end.group(1)[0] == fence[0] and len(end.group(1)) >= len(fence):
+                closing = cursor
+                break
+            cursor += 1
+        if closing is None:  # an unclosed fence is prose, not a snippet that swallows the section
+            prose.append(lines[index])
+            index += 1
+            continue
+        flush_prose()
+        info = opening.group(2).strip()
+        parts.append(
+            HelpPart(
+                "code",
+                "\n".join(lines[index + 1 : closing]),
+                info.split()[0] if info else "text",
+            )
+        )
+        index = closing + 1
+    flush_prose()
+    return parts
 
 
 def section_titles() -> list[str]:

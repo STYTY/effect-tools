@@ -102,9 +102,16 @@ def test_collect_absorbs_an_agents_result_file(tmp_path: Path) -> None:
 
         collected = service.dispatch("collect_agent_results", {}, lambda *_: None, threading.Event())
         assert collected["documents"] == 1
-        assert collected["facets"] >= 3, collected
+        assert collected["staged"] >= 3, collected
+        assert collected["written"] == 0, "absorption must not write live rows"
         assert collected["tasks"] == 1
 
+        # Nothing is live until an item is accepted.
+        dimensions = {item["dimension"] for item in service.dispatch("list_facets", {}, lambda *_: None, threading.Event())["dimensions"]}
+        assert not ({"summary", "tag", "entity:版本"} & dimensions)
+
+        accepted = service.dispatch("accept_staged_changes", {}, lambda *_: None, threading.Event())
+        assert accepted["accepted"] >= 3
         dimensions = {item["dimension"] for item in service.dispatch("list_facets", {}, lambda *_: None, threading.Event())["dimensions"]}
         assert {"summary", "tag", "entity:版本"} <= dimensions
     finally:
@@ -126,7 +133,7 @@ def test_collect_is_idempotent_and_archives_the_task(tmp_path: Path) -> None:
         first = service.dispatch("collect_agent_results", {}, lambda *_: None, threading.Event())
         second = service.dispatch("collect_agent_results", {}, lambda *_: None, threading.Event())
 
-        assert first["tasks"] == 1 and first["facets"] == 1
+        assert first["tasks"] == 1 and first["staged"] == 1
         assert second["tasks"] == 0, "an absorbed task must not be processed twice"
         assert (queue / agent.PROCESSED_DIRNAME / task["task"]).is_dir(), "the task should be archived"
     finally:

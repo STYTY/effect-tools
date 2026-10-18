@@ -12,7 +12,17 @@ from pathlib import Path
 
 from knowledge_base.diagnostics import debug_log
 from knowledge_base.ops.registry import Progress, op
+from knowledge_base.store import utc_now
 from knowledge_base.sync import embed_missing_chunks, purge_deleted, scan_markdown, sync_source
+
+#: How many newly imported/updated documents one import may hand to the agent automatically. The
+#: cap is the point: an agent call is slow and a first import of a thousand files must not try to
+#: write a thousand-document task in one go. The user can always export more from the queue surface.
+AUTO_TASK_DOCUMENT_LIMIT = 5
+
+#: ``meta`` key for the "analyse after import" switch. Absent means on, which is the behaviour this
+#: feature was added for; "0" turns it off for a corpus where the user prefers to control the cost.
+AUTO_ANALYZE_META = "auto_analyze"
 
 
 class MaintenanceOps:
@@ -32,6 +42,11 @@ class MaintenanceOps:
         # for review. It is carried separately from ``updated`` so the import summary can say so.
         totals = {"added": 0, "updated": 0, "deleted": 0, "renamed": 0, "skipped": 0, "proposed": 0}
         summary: list[str] = []
+        #: Documents this run actually added/updated/renamed, newest first, capped by each source.
+        #: ``last_seen`` is only rewritten for those, which is what makes the post-import task
+        #: package about *what changed* instead of the whole source.
+        changed_documents = []
+        started_at = utc_now()
 
         for root in roots:
             if cancel.is_set():
@@ -58,6 +73,13 @@ class MaintenanceOps:
             if document_ids:
                 self.db.assign_documents(collection_id, document_ids)
             debug_log(f"import: organised {len(document_ids)} documents into collection {collection_id}")
+
+            if stats.added or stats.updated or stats.renamed:
+                changed_documents.extend(
+                    self.db.recently_touched_documents(
+                        source_id, since=started_at, limit=AUTO_TASK_DOCUMENT_LIMIT
+                    )
+                )
 
         # Embedding is an accelerator, never a prerequisite. Two rules here:
         #  1. never start a 90 MB model download behind the user's back - if the model is not
@@ -90,7 +112,116 @@ class MaintenanceOps:
                 totals["embedding_error"] = f"{type(exc).__name__}: {exc}"
                 summary.append(f"向量化失败（全文检索仍可用）：{exc}")
 
-        return {"cancelled": cancel.is_set(), "summary": summary, "totals": totals}
+        # Import must never leave a library unanalysed. The pass is the same incremental one the
+        # 智能梳理 button runs (only new/changed chunks are touched; measured 1.43 s for 1826
+        # chunks), so doing it here costs little and removes the "I imported, why is everything
+        # empty?" state entirely. ``use_agent=False`` is deliberate: an agent call per import would
+        # be slow and surprising; the task package below is the agent path.
+        analysis: dict = {}
+        agent_tasks: list[dict] = []
+        if cancel.is_set():
+            summary.append("已取消：自动梳理未执行")
+        elif self._auto_analyze_enabled(args):
+            try:
+                analysis = self._op_analyze(
+                    {
+                        "use_agent": False,
+                        "suggest": not args.get("no_embed"),
+                        "auto": True,
+                    },
+                    progress,
+                    cancel,
+                )
+                summary.append(
+                    "自动梳理：{chunks} 个文本块（跳过 {skipped} 个未变化，{seconds}s）".format(
+                        chunks=analysis.get("chunks", 0),
+                        skipped=analysis.get("skipped_chunks", 0),
+                        seconds=analysis.get("seconds", 0),
+                    )
+                )
+                if analysis.get("suggestions"):
+                    summary.append(f"归档建议 {analysis.get('suggestions')} 条（在「归档建议」里审阅）")
+                elif analysis.get("filing_abstained"):
+                    summary.append("归档建议：置信度不足，未给出建议")
+            except Exception as exc:  # noqa: BLE001 - local facets are already written
+                debug_log(f"import: auto analyze failed -> {type(exc).__name__}: {exc}")
+                summary.append(f"自动梳理失败（文档已入库）：{type(exc).__name__}: {exc}")
+        # The agent task package is independent of the analysis switch: a user who turned the
+        # automatic analysis off still wants newly imported documents queued for the agent.
+        if not cancel.is_set():
+            agent_tasks = self._auto_export_agent_tasks(changed_documents, progress, cancel, summary)
+
+        return {
+            "cancelled": cancel.is_set(),
+            "summary": summary,
+            "totals": totals,
+            "analysis": analysis,
+            "agent_tasks": agent_tasks,
+        }
+
+    def _auto_analyze_enabled(self, args: dict) -> bool:
+        """Whether this import should run the cheap analysis pass.
+
+        On by default (the defect was a library left unanalysed); off when the caller passes
+        ``auto_analyze: False`` or when the setting stored in ``meta`` says "0". The switch exists
+        because the cost is linear in the number of *new* chunks: ~1.4 s for 1826 chunks is a good
+        trade on a normal import and a needless wait if someone is bulk-loading a very large corpus
+        and intends to run 智能梳理 themselves once afterwards.
+        """
+        explicit = args.get("auto_analyze")
+        if explicit is not None:
+            return bool(explicit)
+        stored = self.db.get_meta(AUTO_ANALYZE_META)
+        if stored is None:
+            return True
+        return str(stored).strip().lower() not in ("0", "false", "off", "no")
+
+    def _auto_export_agent_tasks(
+        self, changed_documents, progress: Progress, cancel: threading.Event, summary: list[str]
+    ) -> list[dict]:
+        """Queue a task package for what the import just changed, when an agent is configured.
+
+        Silently skipped when no agent is configured: the file protocol is optional, and an import
+        that printed "no agent" every time would be noise. Bounded to
+        :data:`AUTO_TASK_DOCUMENT_LIMIT` documents, and skipped entirely when nothing changed - so a
+        re-import of an unchanged folder writes no package, which is what makes the automatic path
+        safe to leave on.
+        """
+        from knowledge_base import agent
+
+        if not changed_documents:
+            return []
+        command = self._agent_command()
+        if not agent.is_configured(command):
+            return []
+        documents = changed_documents[:AUTO_TASK_DOCUMENT_LIMIT]
+        try:
+            created = self._export_tasks_for(
+                documents,
+                batch=AUTO_TASK_DOCUMENT_LIMIT,
+                progress=progress,
+                cancel=cancel,
+            )["tasks"]
+        except Exception as exc:  # noqa: BLE001 - the import itself already succeeded
+            debug_log(f"import: auto export failed -> {type(exc).__name__}: {exc}")
+            summary.append(f"智能体任务包生成失败：{type(exc).__name__}: {exc}")
+            return []
+        if created:
+            summary.append(
+                f"已为 {len(documents)} 篇新文档生成 {len(created)} 个智能体任务包"
+                "（工具栏「智能体队列」可见，等结果写回后吸收）"
+            )
+        return created
+
+    @op("set_auto_analyze")
+    def _op_set_auto_analyze(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
+        """Turn the post-import analysis pass on or off; returns the effective state.
+
+        Light: one ``meta`` row, no work - the setting is read by the next import.
+        """
+        enabled = bool(args.get("enabled", True))
+        self.db.set_meta(AUTO_ANALYZE_META, "1" if enabled else "0")
+        return {"auto_analyze": enabled}
 
     @op("rebuild_fts", heavy=True)
     def _op_rebuild_fts(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:

@@ -29,21 +29,25 @@ import time
 import traceback
 from pathlib import Path
 
+from knowledge_base.api_server import DISCOVERY_FILENAME, ApiServer
 from knowledge_base.diagnostics import debug_log
 from knowledge_base.embed import DEFAULT_MODEL, Embedder, spec_for
 from knowledge_base.ops import (
     AgentOps,
     AnalysisOps,
+    ApiOps,
     BrowseOps,
     ExportOps,
     LibraryOps,
     MaintenanceOps,
     ModelOps,
     ReviewOps,
+    StagingOps,
     WatchOps,
 )
 from knowledge_base.ops.registry import HEAVY_OPS, LIGHT_OPS, OPS, Progress
 from knowledge_base.store import Database, default_db_path
+from knowledge_base.tokens import SqliteTokenStore
 from knowledge_base.watch import Watcher
 
 #: Re-exported for the worker, which asks this module what counts as heavy work.
@@ -62,8 +66,10 @@ class BackendService(
     ModelOps,
     MaintenanceOps,
     ReviewOps,
+    StagingOps,
     WatchOps,
     ExportOps,
+    ApiOps,
 ):
     """Owns the database connection, the embedding model and the import pipeline."""
 
@@ -98,6 +104,24 @@ class BackendService(
         # constructed here, holds no connection of its own, and reads its enable flag and interval
         # from the ``meta`` table on every call so the settings dialog remains the only writer.
         self.watcher = Watcher(self)
+
+        # The local HTTP API (智能体访问). It is wired here because this process owns the database:
+        # the server calls back into ``dispatch`` for every endpoint and writes its audit rows
+        # through the same connection, so an out-of-process API server could not see the live data.
+        # It starts by default - the release announces it - unless ``meta["api_enabled"]`` says
+        # otherwise; a bind failure is recorded in ``_api_error`` and never prevents the library
+        # from opening. ``close()`` stops it *before* the database is closed, so an in-flight
+        # request cannot reach a closed connection.
+        self.api_store = SqliteTokenStore(self.db)
+        self.api = ApiServer(
+            self,
+            self.api_store,
+            discovery_path=self.db_path.parent / DISCOVERY_FILENAME,
+            audit=self.audit_api_call,
+        )
+        self._api_error: str | None = None
+        if self.api_enabled_setting():
+            self.start_api()
 
     def _read_stored_model(self) -> str | None:
         """Peek at the persisted model id without opening a second pooled connection."""
@@ -173,6 +197,10 @@ class BackendService(
     # ----------------------------------------------------------------- close
 
     def close(self) -> None:
+        # Order matters: the HTTP handlers call back into ``dispatch`` and write audit rows through
+        # this connection. Stop (and join) the listener first; only then is it safe to close the
+        # database. ``stop_api`` is best effort, like the close below.
+        self.stop_api()
         try:
             self.db.close()
         except Exception:  # noqa: BLE001

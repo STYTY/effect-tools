@@ -29,7 +29,7 @@ from knowledge_base.client import BackendClient
 from knowledge_base.store import default_db_path
 from knowledge_base.ui.analysis import AnalysisMixin
 from knowledge_base.ui.browse import BrowseMixin
-from knowledge_base.ui.constants import HEADLESS, HEAVY_OPS, asset_icon
+from knowledge_base.ui.constants import HEADLESS, HEAVY_OPS, ROLE_ID, asset_icon
 from knowledge_base.ui.help import HelpMixin
 from knowledge_base.ui.panels import (
     RESULTS_COLUMN_MAX_PX,
@@ -37,9 +37,11 @@ from knowledge_base.ui.panels import (
     PanelsMixin,
 )
 from knowledge_base.ui.preview import PreviewMixin
+from knowledge_base.ui.queue import AgentQueueMixin
 from knowledge_base.ui.review import ReviewMixin
 from knowledge_base.ui.seeds import SeedsMixin
 from knowledge_base.ui.settings import SettingsDialog, SettingsMixin
+from knowledge_base.ui.staged import StagedReviewMixin
 from knowledge_base.ui.suggestions import SuggestionsMixin
 from knowledge_base.ui.tasks import TaskMixin
 from knowledge_base.ui.theme import ThemeMixin
@@ -71,6 +73,8 @@ class KnowledgeBaseWindow(
     SeedsMixin,
     AnalysisMixin,
     SuggestionsMixin,
+    AgentQueueMixin,
+    StagedReviewMixin,
     ReviewMixin,
     HelpMixin,
     SettingsMixin,
@@ -126,10 +130,35 @@ class KnowledgeBaseWindow(
         self.help_dialog = None
         self.help_browser = None
         self.help_jump = None
+        #: 智能体队列 surface: the dialog, its tree and the last reply it rendered (so reopening is
+        #: instant and a refresh can redraw before the new answer lands).
+        self.agent_queue_dialog = None
+        self.agent_queue_tree = None
+        self._queue_payload: dict = {}
+        self._queue_root = ""
+        self._queue_refresh_scheduled = False
+        #: 待审核变更 surface (the staged agent queue) and the last reply it rendered.
+        self.staged_dialog = None
+        self.staged_tree = None
+        self._staged_payload: dict = {}
+        self._staged_counts: dict = {}
         self._lock_target_chunk_id: int | None = None
         self._lock_target_locked = False
         self.facets_ready = False
+        #: 结构化 area state. Deliberately *not* persisted: the plan asks for "remembered for the
+        #: session", and a collapsed panel that comes back open (or closed) on the next launch
+        #: without the user asking would be a setting nobody can find.
+        self._structured_expanded = False
+        self._structured_show_all: set[str] = set()
+        self._structured_facets: list[dict] = []
+        #: Set when a 出处 chip in the staged-review dialog asks for a chunk of a document that is
+        #: not the one on screen; applied by ``_finish_read_file`` once that document has rendered.
+        self._pending_chunk_jump: dict | None = None
+        self._pending_detail_jump: dict | None = None
         self._seed_counts: dict[int, int] = {}
+        self._description_counts: dict[int, int] = {}
+        self._descriptions: dict[int, str] = {}
+        self._pending_description_edit: int | None = None
         self._seed_rows: dict[int, list] = {}
         self._current_document: dict | None = None
         self._model_status: dict = {}
@@ -472,6 +501,11 @@ class KnowledgeBaseWindow(
 
     def _on_failed(self, rid: int, error: str) -> None:
         purpose = self._purpose.pop(rid, None)
+        if purpose == "staged_jump":
+            # The chip asked for a document outside the current list and resolving it failed;
+            # there is no page coming, so the pending jump must not fire on the next read_file.
+            self._pending_detail_jump = None
+            self._pending_chunk_jump = None
         if purpose == "watch_scan":
             # A failed periodic pass is reported quietly: it is background work the user did not
             # ask for, so it must not raise a modal box or a task report over whatever they are
@@ -508,17 +542,17 @@ class KnowledgeBaseWindow(
         # never polled, because the number only moves when this window or the gate changes it.
         self.run_light("proposal_counts")
         self.run_light("agent_queue")
+        self.run_light("staged_counts")
         self.run_light("seed_counts")
 
     # ------------------------------------------------------------- 定时扫描 (periodic watch)
 
     # Why this is safe to run automatically, without asking the user first:
     #
-    # * The worker's scan does exactly two things. It **absorbs** whatever the agent has written
-    #   into the queue - tags, summaries and entities are additive, and an agent ``enrich`` is only
-    #   turned into a *proposal*, which still has to be reviewed and accepted before it can change a
-    #   locked paragraph. Nothing the user wrote is rewritten by a pass.
-    # * The other half is the ordinary incremental import, which is content-hash addressed and
+    # * The worker's scan does exactly two things. It **stages** whatever the agent has written into
+    #   the queue - every item lands in 「待审核变更」 and the live tables are untouched until the
+    #   user accepts it, so a pass cannot apply an agent's opinion by itself. It also digests the
+    #   watch folder and runs the ordinary incremental import, which is content-hash addressed and
     #   idempotent: a no-change pass over 60 documents measured 0.02-0.05 s, so a tick that finds
     #   nothing costs less than a repaint. Files modified in the last few seconds are skipped by the
     #   scanner's own settle guard, so a half-written file is never imported.
@@ -623,6 +657,10 @@ class KnowledgeBaseWindow(
                 self.watch_timer.stop()
         self._render_watch_status(payload)
         self._watch_refresh(payload)
+        # A scan digests the watch folder, absorbs agent results and may have produced new task
+        # packages. The queue surface is exactly the view that has to catch up, and only while it
+        # is open - the refresh is coalesced and never touches the search box.
+        self._refresh_agent_queue()
 
     def _on_watch_failed(self, error: str) -> None:
         self._watch_scan_rid = None
@@ -793,6 +831,13 @@ class KnowledgeBaseWindow(
             "unlock_chunk": self._finish_chunk_lock,
             "export_agent_tasks": self._finish_export_agent_tasks,
             "collect_agent_results": self._finish_collect_agent_results,
+            "archive_agent_task": self._finish_archive_agent_task,
+            "staged_changes": self._finish_staged_changes,
+            "staged_counts": self._finish_staged_counts,
+            "accept_staged_changes": self._finish_accept_staged,
+            "reject_staged_changes": self._finish_reject_staged,
+            "clear_staged_rejections": self._finish_clear_staged_rejections,
+            "set_auto_analyze": self._finish_set_auto_analyze,
             "agent_queue": self._finish_agent_queue,
             "set_agent_queue": self._finish_agent_queue,
             "set_agent": self._finish_agent_queue,
@@ -801,6 +846,9 @@ class KnowledgeBaseWindow(
             "remove_seed": self._finish_remove_seed,
             "list_facets": self._finish_list_facets,
             "document_facets": self._finish_document_facets,
+            # A 出处 chip in the staged-review dialog may name a document outside the browse list;
+            # this resolves its path (the ordinary light op) and then loads it behind the dialog.
+            "staged_jump": self._finish_staged_document_detail,
             "collection_write": self._finish_collection_write,
             # 定时扫描: the light status query arms the timer, the scan reply decides what to
             # redraw. ``watch_scan`` is overridden here *before* the heavy fallback is filled in
@@ -867,12 +915,22 @@ class KnowledgeBaseWindow(
         self._render_model()
 
     def _finish_read_file(self, _purpose: str, _rid: int, data: object) -> None:
+        # A new document means the previous document's structured rows are no longer true. Blank
+        # them before the new facets reply lands, so an old 出处 chip can never point at the new
+        # page's text.
+        self._clear_structured_area()
         self._render_preview(data if isinstance(data, dict) else {})
+        # A staged-review 出处 chip that named another document is applied here: the page is now
+        # rendered, so the heading/body anchor can actually be found and centred.
+        self._apply_pending_chunk_jump()
         # Ask which chunks of the document just opened are review-locked. One query per document
         # the user actually looks at, never a poll.
         document = self._current_document or {}
         if document.get("id"):
             self._submit("list_locks", "list_locks", document_id=int(document["id"]))
+            # Also (re)load the facets, so the 章节主题 / 建议分类 lines belong to the document on
+            # screen - including one opened from a search hit, which does not go through browse.
+            self._submit("document_facets", "document_facets", document_id=int(document["id"]))
 
     def _finish_document_locks(self, _purpose: str, _rid: int, data: object) -> None:
         payload = data if isinstance(data, dict) else {}
@@ -920,6 +978,10 @@ class KnowledgeBaseWindow(
         # analysis module, next to the method names it quotes.
         self._show_task_report("智能梳理完成", self.analyze_report(payload))
         self._submit("suggestions", "list_suggestions", status="pending")
+        # The 建议分类 line in the document view comes from this pass: refresh it in place.
+        document = self._current_document or {}
+        if document.get("id"):
+            self._submit("document_facets", "document_facets", document_id=int(document["id"]))
 
     def _finish_suggestions(self, _purpose: str, _rid: int, data: object) -> None:
         self._render_suggestions(data if isinstance(data, dict) else {})
@@ -978,23 +1040,48 @@ class KnowledgeBaseWindow(
             "用 OpenCode（或任何工具）打开任务目录，按里面的 README 把结果写到 out/result.json，"
             "再点「吸收智能体结果」。",
         )
-        self.run_light("agent_queue")
+        self.open_agent_queue()
 
     def _finish_collect_agent_results(self, _purpose: str, _rid: int, data: object) -> None:
-        queued = int(data.get("proposals") or 0)
+        staged = int(data.get("staged") or 0)
+        already = int(data.get("already_present") or 0)
+        remembered = int(data.get("remembered") or 0)
+        content = int(data.get("proposals") or 0)
         self._show_task_report(
-            "已吸收智能体结果",
-            f"合并 {data.get('documents')} 篇 / {data.get('facets')} 条抽取，归档 {data.get('tasks')} 个任务。\n"
-            + (f"新增待审阅提案 {queued} 条（在「变更提案」里审阅，不会直接改写正文）\n" if queued else "")
-            + (f"跳过：{'；'.join(data.get('skipped') or [])}" if data.get("skipped") else ""),
+            "已暂存智能体结果，等待你确认",
+            f"暂存 {staged} 项，涉及 {data.get('documents')} 篇文档；归档 {data.get('tasks')} 个任务。\n"
+            + (f"其中章节主题 {int(data.get('sections') or 0)} 项，正文补充提案 {content} 项。\n" if content else "")
+            + (f"已存在（不会重复写入）{already} 项。\n" if already else "")
+            + (f"你之前拒绝过的 {remembered} 项未再出现。\n" if remembered else "")
+            + "没有写入任何正文或抽取结果：在「待审核变更」里逐条接受后才会生效。"
+            + (f"\n跳过：{'；'.join(data.get('skipped') or [])}" if data.get("skipped") else ""),
         )
+        # Absorption only staged items: open the review surface so the user sees what to decide.
+        self.open_staged_changes()
         self.run_light("agent_queue")
         self.run_light("proposal_counts")
-        self._submit("list_facets", "list_facets")
+        self._refresh_agent_queue()
+
+    def _finish_archive_agent_task(self, _purpose: str, _rid: int, data: object) -> None:
+        self.statusBar().showMessage(
+            f"已归档任务 {data.get('task', '')}（未暂存，结果留在 processed/）。", 8000
+        )
+        self.run_light("agent_queue")
+        self._refresh_agent_queue()
+
+    def _finish_set_auto_analyze(self, _purpose: str, _rid: int, data: object) -> None:
+        enabled = bool((data or {}).get("auto_analyze"))
+        self._stats["auto_analyze"] = enabled
+        self.statusBar().showMessage(
+            "已开启：导入后自动梳理。" if enabled else "已关闭：导入后不再自动梳理（仍可点「智能梳理」）。",
+            8000,
+        )
 
     def _finish_agent_queue(self, _purpose: str, _rid: int, data: object) -> None:
         if data.get("pending_count") is not None:
             self._render_queue(data)
+            # The queue dialog and the settings label are two views of one reply.
+            self._render_agent_queue(data)
         elif self.settings_dialog is not None:
             self.settings_dialog.refresh(data, {}, self.client.is_alive(), self.client.pid)
         if getattr(self, "agent_command", None) is not None and data.get("command") is not None:
@@ -1033,7 +1120,94 @@ class KnowledgeBaseWindow(
         self.facets_ready = True
 
     def _finish_document_facets(self, _purpose: str, _rid: int, data: object) -> None:
-        self._render_facets(data if isinstance(data, dict) else {})
+        payload = data if isinstance(data, dict) else {}
+        # ``_render_facets`` keeps the 章节主题 line and decides the 建议分类 verdict; the structured
+        # area then replaces the old single 抽取维度 line with the badge summary + groups.
+        self._render_facets(payload)
+        self._render_structured_area(payload)
+
+    # ---------------------------------------------------- jumping to a chunk (出处 chips)
+
+    def open_document_at_chunk(
+        self,
+        document_id: int,
+        *,
+        chunk_id: int = 0,
+        heading_path: str = "",
+        ordinal: object = None,
+    ) -> None:
+        """Open ``document_id`` and centre the preview on one of its chunks, without a dialog.
+
+        Used by the 出处 chip in the staged-review dialog. The review dialog is non-modal and stays
+        open: the preview behind it changes and the dialog keeps its place, so the user can look at
+        what a staged item refers to and still accept/reject it afterwards. No synchronous query:
+        a document already in the browse list is opened through the ordinary read_file path, and a
+        document outside the current list is resolved with the existing ``document_detail`` op.
+        """
+        document_id = int(document_id or 0)
+        if document_id <= 0:
+            self.statusBar().showMessage("这条变更没有可打开的文档。", 6000)
+            return
+        jump = {
+            "chunk_id": int(chunk_id or 0),
+            "heading_path": str(heading_path or ""),
+            "ordinal": ordinal,
+        }
+        target = self._browse_item_for_document(document_id)
+        if target is not None:
+            self._pending_chunk_jump = jump
+            if self.browse_view.currentItem() is target:
+                self._show_browsed_document(target)
+            else:
+                self.browse_view.setCurrentItem(target)
+            return
+        # The document is not in the current list, so its path must be resolved first. Keep the
+        # jump aside: if ``document_detail`` fails there is nothing to apply later.
+        self._pending_detail_jump = jump
+        self._submit("staged_jump", "document_detail", document_id=document_id)
+
+    def _browse_item_for_document(self, document_id: int):
+        """The browse row for ``document_id``, if that document is in the current list."""
+        view = getattr(self, "browse_view", None)
+        if view is None:
+            return None
+        for index in range(view.topLevelItemCount()):
+            item = view.topLevelItem(index)
+            if item is not None and item.data(0, ROLE_ID) == document_id:
+                return item
+        return None
+
+    def _finish_staged_document_detail(self, _purpose: str, _rid: int, data: object) -> None:
+        """A ``document_detail`` reply that came from a 出处 chip: load that document's file."""
+        payload = data if isinstance(data, dict) else {}
+        path = str(payload.get("abs_path") or "")
+        if not path:
+            self.statusBar().showMessage("找不到这篇文档的源文件，无法定位出处。", 7000)
+            self._pending_chunk_jump = None
+            self._pending_detail_jump = None
+            return
+        self._pending_chunk_jump = getattr(self, "_pending_detail_jump", None)
+        self._pending_detail_jump = None
+        self._current_document = {
+            "id": int(payload.get("id") or 0),
+            "abs_path": path,
+            "rel_path": str(payload.get("rel_path") or ""),
+            "title": str(payload.get("title") or ""),
+            "tags": payload.get("tags") or [],
+        }
+        self._active_source = "browse"
+        self._submit("read_file", "read_file", path=path)
+
+    def _apply_pending_chunk_jump(self) -> None:
+        jump = getattr(self, "_pending_chunk_jump", None)
+        if not isinstance(jump, dict):
+            return
+        self._pending_chunk_jump = None
+        self._jump_to_chunk(
+            chunk_id=int(jump.get("chunk_id") or 0),
+            heading_path=str(jump.get("heading_path") or ""),
+            ordinal=jump.get("ordinal"),
+        )
 
     def _finish_collection_write(self, _purpose: str, _rid: int, _data: object) -> None:
         self.refresh_all()

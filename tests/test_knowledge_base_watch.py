@@ -295,8 +295,15 @@ def test_an_agent_result_is_absorbed_on_the_next_pass(env) -> None:
     assert result["absorbed_tasks"] == 1
     assert result["absorbed_documents"] == 1
     assert result["last_error"] == ""
-    # It went through the existing collection path: the task is archived exactly as the button does.
+    # Absorption stages; the task is archived exactly as the button does. Nothing is live yet.
     assert (queue / agent.PROCESSED_DIRNAME / task["task"]).is_dir()
+    dimensions = {item["dimension"] for item in _run(service, "list_facets")["dimensions"]}
+    assert not ({"summary", "tag"} & dimensions), "a scan must not apply an agent's opinion"
+    staged = _run(service, "staged_changes", states=["pending"])
+    assert {"summary", "tag"} <= {item["kind"] for item in staged["items"]}
+
+    accepted = _run(service, "accept_staged_changes")
+    assert accepted["accepted"] == 2
     dimensions = {item["dimension"] for item in _run(service, "list_facets")["dimensions"]}
     assert {"summary", "tag"} <= dimensions
 

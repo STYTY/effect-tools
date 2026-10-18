@@ -65,11 +65,16 @@ HEAVY_OPS = {
     "analyze",
     "apply_suggestions",
     "accept_proposals",
+    "accept_staged_changes",
     "export_model_pack",
     # 定时扫描: one pass walks every source folder and can import files, so the manual 「立即扫描」
     # button runs it as a heavy job like an import. The timer's own ticks go through
     # ``_watch_tick`` instead, which keeps its own "one pass at a time" guard.
     "watch_scan",
+    # 智能体访问: flipping the local HTTP API on/off at runtime starts or stops a listening socket
+    # and rewrites the discovery file, which is lifecycle work rather than a metadata write. The
+    # token operations stay light (one small-table write each).
+    "api_set_enabled",
 }
 
 # A modal dialog needs a human. When the window runs offscreen (automated verification) a

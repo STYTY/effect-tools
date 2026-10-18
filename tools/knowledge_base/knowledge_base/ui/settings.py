@@ -1,4 +1,4 @@
-"""Settings: the model, the backend process, the agent command, the periodic scan and maintenance.
+"""Settings: the model, the backend process, the agent command, agent access and maintenance.
 
 The dialog owns no state of its own: every control calls a method on the window, which submits an
 operation and lets the reply travel back through the normal signal path. That is what keeps the
@@ -8,15 +8,23 @@ The single cache is the 定时扫描 report, kept so the panel can be redrawn as
 while the dialog sits open. It is still only ever a copy of a ``watch_status`` reply, never a second
 source of truth for whether the scanner is on: the switch and the interval both round-trip through
 ``set_watch``.
+
+「智能体访问」 follows the same rule, with one deliberate exception: the created token's plaintext is
+shown from the *create reply* and nowhere else. It is cleared when the dialog is hidden, never
+logged, and never re-fetched (the database only stores its digest).
 """
 
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -25,16 +33,20 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPushButton,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from knowledge_base.client import BackendClient
 from knowledge_base.embed import MODEL_CATALOG
+from knowledge_base.tokens import SCOPES, SCOPE_LABELS, VALIDITIES
 from knowledge_base.watch import (
     DEFAULT_INTERVAL_SECONDS,
     MIN_INTERVAL_SECONDS,
@@ -54,9 +66,80 @@ WATCH_INTERVAL_MAX_SECONDS = 3600
 #: The switch. Worded as what it does, not as what it is, because it runs without asking.
 WATCH_LABEL = "定时扫描（自动吸收与增量同步）"
 
+#: The agent-access switch.  Same rule: say what it does.
+API_LABEL = "启用本机 HTTP API（只监听 127.0.0.1）"
+
+
+def _api_time(value: object) -> datetime | None:
+    """Parse an ISO timestamp from an API reply, tolerating ``Z`` and naive values."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _api_expiry_view(value: object) -> tuple[str, str]:
+    """``(到期文字, 状态)`` for one token row.
+
+    Remaining time is computed from the wall clock, not stored: the row is a snapshot of a fixed
+    instant, while "剩 23 小时" is only true now.  A never-expiring token says so explicitly rather
+    than showing an empty cell, because an empty cell reads as "unknown".
+    """
+    if value in (None, ""):
+        return ("永不过期", "有效")
+    expiry = _api_time(value)
+    if expiry is None:
+        return (str(value), "未知")
+    remaining = (expiry - datetime.now(timezone.utc)).total_seconds()
+    if remaining <= 0:
+        return ("已过期", "已过期")
+    if remaining < 3600:
+        return (f"剩余 {max(1, int(remaining // 60))} 分钟", "有效")
+    if remaining < 86400:
+        return (f"剩余 {int(remaining // 3600)} 小时", "有效")
+    return (f"剩余 {int(remaining // 86400)} 天", "有效")
+
+
+def _api_last_used_view(value: object) -> str:
+    """「从未使用 / 3 分钟前 / 2026-10-18」 for the token table."""
+    used = _api_time(value)
+    if used is None:
+        return "从未使用"
+    seconds = max(0.0, (datetime.now(timezone.utc) - used).total_seconds())
+    if seconds < 90:
+        return "刚刚"
+    if seconds < 3600:
+        return f"{int(seconds // 60)} 分钟前"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)} 小时前"
+    if seconds < 30 * 86400:
+        return f"{int(seconds // 86400)} 天前"
+    return used.astimezone().strftime("%Y-%m-%d")
+
+
+def _api_audit_view(rows: object) -> str:
+    """The 最近访问 label: at most the last few lines, newest first."""
+    if not isinstance(rows, list):
+        return "尚无访问记录。"
+    lines: list[str] = []
+    for row in rows[:5]:
+        if not isinstance(row, dict):
+            continue
+        at = _api_time(row.get("at"))
+        stamp = at.astimezone().strftime("%m-%d %H:%M:%S") if at else str(row.get("at") or "?")
+        lines.append(
+            f"{stamp}  {row.get('method') or ''} {row.get('endpoint') or ''} → "
+            f"{row.get('status') if row.get('status') is not None else '?'}"
+        )
+    return "\n".join(lines) if lines else "尚无访问记录。"
+
 
 class SettingsDialog(QDialog):
-    """Model, backend, agent and 定时扫描 settings. All actions go through the backend."""
+    """Model, backend, agent, agent-access and 定时扫描 settings. All actions go through the backend."""
 
     def __init__(self, window: "KnowledgeBaseWindow") -> None:
         super().__init__(window)
@@ -183,11 +266,27 @@ class SettingsDialog(QDialog):
         queue_open = QPushButton("打开文件夹")
         queue_open.setToolTip("用资源管理器打开任务队列，方便把结果放进去或查看已处理的任务。")
         queue_open.clicked.connect(self.window.open_agent_queue_folder)
+        queue_surface = QPushButton("智能体队列…")
+        queue_surface.setToolTip(
+            "打开队列界面：发件箱（等结果）、收件箱（可吸收，含将暂存条数）、已处理。\n"
+            "在那里可以复制提示词、逐条或全部吸收、归档任务。"
+        )
+        queue_surface.clicked.connect(self.window.open_agent_queue)
+        # Importing now analyses automatically; the switch exists for very large imports where the
+        # extra pass is a wait the user would rather pay once, later, on purpose.
+        self.auto_analyze_check = QCheckBox("导入后自动梳理（抽取 + 归档建议）")
+        self.auto_analyze_check.setToolTip(
+            "开启（默认）：每次导入后自动跑一遍增量梳理，库不会停在「导入了但什么都没分析」的状态。\n"
+            "实测 1826 个新文本块约 1.4 秒；只处理新增/变化的块，重复导入几乎不花时间。\n"
+            "关闭后仍可随时点工具栏「智能梳理」。"
+        )
+        self.auto_analyze_check.toggled.connect(self._on_auto_analyze_changed)
         queue_row = QWidget()
         queue_row.setLayout(QHBoxLayout())
         queue_row.layout().setContentsMargins(0, 0, 0, 0)
         queue_row.layout().addWidget(export_button)
         queue_row.layout().addWidget(collect_button)
+        queue_row.layout().addWidget(queue_surface)
         queue_row.layout().addWidget(queue_open)
         queue_row.layout().addStretch()
 
@@ -202,7 +301,146 @@ class SettingsDialog(QDialog):
         agent_form.addRow("任务队列", self.queue_value)
         agent_form.addRow("", queue_path_row)
         agent_form.addRow("", queue_row)
+        agent_form.addRow("导入之后", self.auto_analyze_check)
         layout.addWidget(agent_box)
+
+        # ---- agent access (智能体访问) ----------------------------------
+        # The whole point of the API: hand an external agent a credential and let it read the
+        # *live* database instead of a task-package snapshot.  Every control here round-trips
+        # through an operation (``api_status``/``api_token_*``/``api_set_enabled``); the dialog
+        # itself owns no credential and never persists a plaintext token.
+        api_box = QFrame()
+        api_box.setObjectName("panel")
+        api_form = QFormLayout(api_box)
+        api_form.setContentsMargins(16, 14, 16, 14)
+
+        #: Guards the switch while a status reply is being rendered, so a refresh is not a user
+        #: edit and cannot bounce an api_set_enabled back to the backend.
+        self._filling_api = False
+        self._api: dict = {}
+        self._api_tokens: list[dict] = []
+        self._api_client: BackendClient | None = None
+
+        self.api_check = QCheckBox(API_LABEL)
+        self.api_check.setToolTip(
+            "开启后，外部智能体可以用你创建的令牌读取当前数据库，而不是拿一份导出快照。\n"
+            "服务只绑定本机回环地址，每个请求都必须带 Bearer 令牌。\n"
+            "关闭会立即停止监听；已经创建并交给别人的令牌仍然留在数据库里，"
+            "重新开启后可以继续使用。"
+        )
+        self.api_check.toggled.connect(self._on_api_toggled)
+
+        self.api_url_value = QLabel("查询中…")
+        self.api_url_value.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        self.api_url_value.setWordWrap(True)
+        self.api_copy_button = QPushButton("复制地址")
+        self.api_copy_button.setToolTip("复制 API 根地址，例如 http://127.0.0.1:53194。")
+        self.api_copy_button.setEnabled(False)
+        self.api_copy_button.clicked.connect(self._copy_api_url)
+        url_row = QWidget()
+        url_row.setLayout(QHBoxLayout())
+        url_row.layout().setContentsMargins(0, 0, 0, 0)
+        url_row.layout().addWidget(self.api_url_value, 1)
+        url_row.layout().addWidget(self.api_copy_button)
+
+        self.api_discovery_value = QLabel("-")
+        self.api_discovery_value.setWordWrap(True)
+        self.api_discovery_value.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+
+        self.api_name = QLineEdit()
+        self.api_name.setPlaceholderText("例如：外部智能体")
+        self.api_name.setToolTip("给这个令牌起个名字，以后在表格里靠它分辨是给谁用的。")
+        self.api_scope = QComboBox()
+        for option in SCOPES:
+            self.api_scope.addItem(f"{option.label}（{option.key}）", option.key)
+        self.api_scope.setToolTip(
+            "只读：只能查询。\n"
+            "批注：可以提交批注（下一阶段的写入接口开放后生效）。\n"
+            "内容提案：可以提议修改正文，但仍需你在审阅界面逐条接受，不会直接改库。"
+        )
+        self.api_validity = QComboBox()
+        for option in VALIDITIES:
+            self.api_validity.addItem(option.label, option.key)
+        default_validity = self.api_validity.findData("24h")
+        if default_validity >= 0:
+            self.api_validity.setCurrentIndex(default_validity)
+        self.api_validity.setToolTip(
+            "令牌到期后自动失效，不需要手动吊销。永不过期适合长期运行的智能体，"
+            "但一旦泄露就永远可用，请谨慎选择。"
+        )
+        self.api_create_button = QPushButton("创建令牌")
+        self.api_create_button.setObjectName("primaryButton")
+        self.api_create_button.setToolTip("生成一个新令牌。令牌明文只在创建后显示一次。")
+        self.api_create_button.clicked.connect(self._create_api_token)
+        create_row = QWidget()
+        create_row.setLayout(QHBoxLayout())
+        create_row.layout().setContentsMargins(0, 0, 0, 0)
+        create_row.layout().addWidget(self.api_create_button)
+        create_row.layout().addStretch()
+
+        # The one-time plaintext.  Hidden until a create reply arrives; ``hideEvent`` clears it so
+        # reopening the dialog never shows an old credential again (the server only kept its hash).
+        self.api_plaintext_box = QWidget()
+        plain_layout = QVBoxLayout(self.api_plaintext_box)
+        plain_layout.setContentsMargins(0, 0, 0, 0)
+        plain_title = QLabel("新令牌（只显示这一次）")
+        self.api_plaintext = QLineEdit()
+        self.api_plaintext.setReadOnly(True)
+        self.api_plaintext.setObjectName("apiPlaintext")
+        self.api_plaintext_copy = QPushButton("复制令牌")
+        self.api_plaintext_copy.setEnabled(False)
+        self.api_plaintext_copy.clicked.connect(self._copy_api_plaintext)
+        plain_row = QWidget()
+        plain_row.setLayout(QHBoxLayout())
+        plain_row.layout().setContentsMargins(0, 0, 0, 0)
+        plain_row.layout().addWidget(self.api_plaintext, 1)
+        plain_row.layout().addWidget(self.api_plaintext_copy)
+        self.api_plaintext_warning = QLabel(
+            "令牌只显示这一次，请立即复制保存；关闭本窗口后将无法再次查看。"
+            "数据库里只保存它的 SHA-256 摘要。"
+        )
+        self.api_plaintext_warning.setWordWrap(True)
+        plain_layout.addWidget(plain_title)
+        plain_layout.addWidget(plain_row)
+        plain_layout.addWidget(self.api_plaintext_warning)
+        self.api_plaintext_box.setVisible(False)
+
+        self.api_table = QTableWidget(0, 7)
+        self.api_table.setHorizontalHeaderLabels(
+            ["前缀", "权限", "到期", "状态", "上次使用", "次数", "操作"]
+        )
+        header = self.api_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setStretchLastSection(True)
+        self.api_table.verticalHeader().setVisible(False)
+        self.api_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.api_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.api_table.setAlternatingRowColors(True)
+        self.api_table.setMinimumHeight(110)
+        self.api_table.setToolTip("吊销会立即生效：同一令牌的下一个请求就会收到 401。")
+
+        self.api_audit_value = QLabel("尚无访问记录。")
+        self.api_audit_value.setWordWrap(True)
+        self.api_audit_value.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+
+        api_form.addRow(self.api_check)
+        api_form.addRow("地址", url_row)
+        api_form.addRow("状态", self.api_discovery_value)
+        api_form.addRow("名称", self.api_name)
+        api_form.addRow("权限", self.api_scope)
+        api_form.addRow("有效期", self.api_validity)
+        api_form.addRow("", create_row)
+        api_form.addRow(self.api_plaintext_box)
+        api_form.addRow("已创建令牌", self.api_table)
+        api_form.addRow("最近访问", self.api_audit_value)
+        layout.addWidget(api_box)
 
         # ---- periodic scan (定时扫描) -----------------------------------
         # Nothing here starts a timer: the scanner runs in the worker and the window owns the timer
@@ -380,6 +618,12 @@ class SettingsDialog(QDialog):
         index = self.model_combo.findData(status.get("model_id"))
         if index >= 0:
             self.model_combo.setCurrentIndex(index)
+        # The import-time analysis switch, from the same stats reply that carries the counts. The
+        # signal is blocked while filling: a state update is not a user edit and must not write back.
+        if "auto_analyze" in stats:
+            self.auto_analyze_check.blockSignals(True)
+            self.auto_analyze_check.setChecked(bool(stats.get("auto_analyze")))
+            self.auto_analyze_check.blockSignals(False)
         # The scanner's line ages ("3 秒前"), and the window already calls this after every finished
         # request - so redrawing here keeps it honest without this dialog owning a timer.
         self._render_watch()
@@ -395,6 +639,19 @@ class SettingsDialog(QDialog):
         """
         super().showEvent(event)
         self._request_watch()
+        self._request_api()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        """Forget the one-time plaintext when the dialog is hidden.
+
+        The create reply is the only moment a token is ever shown.  Keeping the text in a widget
+        across a close/reopen would quietly turn "shown once" into "shown every time the settings
+        are opened", and the token would sit in a UI object long after the user believes it is
+        gone.  Clearing here also means a second dialog surface starts empty, which is what the
+        warning promised.
+        """
+        self._clear_api_plaintext()
+        super().hideEvent(event)
 
     def _request_watch(self, op: str = "watch_status", **args) -> None:
         """Submit a scanner request. The reply is rendered by :meth:`_on_client_finished`.
@@ -470,6 +727,201 @@ class SettingsDialog(QDialog):
         if self._filling_watch:
             return
         self.window.configure_watch_folder(ingest_archive=bool(checked))
+
+    def _on_auto_analyze_changed(self, checked: bool) -> None:
+        """Persist the import-time analysis switch (one light request, no restart)."""
+        self.window.run_light("set_auto_analyze", enabled=bool(checked))
+
+    # ------------------------------------------------------- agent access (智能体访问)
+
+    def _request_api(self) -> None:
+        """Ask for the API's state and the token list; replies render through ``_on_api_reply``."""
+        self._follow_api_replies()
+        self.window._submit("api_status", "api_status")
+        self.window._submit("api_token_list", "api_token_list")
+
+    def _follow_api_replies(self) -> None:
+        """Listen to the current client's replies, once per client (a database switch replaces it)."""
+        client = self.window.client
+        if client is self._api_client:
+            return
+        client.finished.connect(self._on_api_reply)
+        self._api_client = client
+
+    def _on_api_reply(self, _rid: int, data: object) -> None:
+        """Render any API reply, identified by its shape rather than by the request id.
+
+        The shapes are disjoint on purpose: only a create reply carries ``plaintext``; only a
+        revoke reply carries ``revoked``; a list reply carries ``tokens``; a status reply carries
+        the running/url/count set.  This is what lets the panel update after a token is created or
+        revoked without a second round trip, and it means a background reply can never be mistaken
+        for a create (which is the one reply allowed to touch the plaintext field).
+        """
+        if not isinstance(data, dict):
+            return
+        if "plaintext" in data and isinstance(data.get("token"), dict):
+            self._show_api_plaintext(str(data.get("plaintext") or ""))
+            self._render_api_tokens(data.get("tokens") or [])
+            self._render_api_status(data.get("status") or {})
+            return
+        if "revoked" in data and "token_id" in data:
+            self._render_api_tokens(data.get("tokens") or [])
+            self._render_api_status(data.get("status") or {})
+            message = (
+                "令牌已吊销，立即失效。" if data.get("revoked") else "该令牌已经是吊销状态。"
+            )
+            self.window.statusBar().showMessage(message, 6000)
+            return
+        if "tokens" in data:
+            self._render_api_tokens(data.get("tokens") or [])
+            self._render_api_status(data.get("status") or {})
+            return
+        if {"running", "enabled", "url", "token_count", "audit_count"} <= set(data):
+            self._render_api_status(data)
+
+    def _show_api_plaintext(self, plaintext: str) -> None:
+        """Show a freshly created token - the only code path allowed to fill this field.
+
+        Never logged, never sent anywhere else.  The name field is cleared so a second click cannot
+        silently create two tokens with the same name while the first is still on screen.
+        """
+        if not plaintext:
+            return
+        self.api_plaintext.setText(plaintext)
+        self.api_plaintext_box.setVisible(True)
+        self.api_plaintext_copy.setEnabled(True)
+        self.api_name.clear()
+        self.api_plaintext.setFocus()
+        self.api_plaintext.selectAll()
+        self.window.statusBar().showMessage(
+            "令牌已创建：只显示这一次，请立即复制保存。", 10000
+        )
+
+    def _clear_api_plaintext(self) -> None:
+        self.api_plaintext.setText("")
+        self.api_plaintext_box.setVisible(False)
+        self.api_plaintext_copy.setEnabled(False)
+
+    def _render_api_status(self, status: dict) -> None:
+        """Fill the switch, the URL and the counters from an ``api_status`` reply."""
+        if not status:
+            return
+        self._api = dict(status)
+        enabled = bool(status.get("enabled"))
+        self._filling_api = True
+        try:
+            blocked = self.api_check.blockSignals(True)
+            self.api_check.setChecked(enabled)
+            self.api_check.blockSignals(blocked)
+        finally:
+            self._filling_api = False
+
+        running = bool(status.get("running"))
+        url = str(status.get("url") or "")
+        if running and url:
+            self.api_url_value.setText(url)
+        elif enabled:
+            self.api_url_value.setText(
+                "未运行（启动失败，原因见下方）" if status.get("error") else "未运行"
+            )
+        else:
+            self.api_url_value.setText("已关闭：外部智能体无法连接")
+        self.api_copy_button.setEnabled(bool(running and url))
+
+        lines = [str(status.get("discovery_path") or "-")]
+        lines.append(
+            f"令牌 {int(status.get('token_count') or 0)} 个 · "
+            f"已记录 {int(status.get('audit_count') or 0)} 次访问"
+        )
+        error = str(status.get("error") or "")
+        if error:
+            lines.append(f"错误：{error}")
+        self.api_discovery_value.setText("\n".join(lines))
+        self.api_audit_value.setText(_api_audit_view(status.get("last_audit")))
+
+    def _render_api_tokens(self, tokens: object) -> None:
+        """Redraw the token table.  The plaintext is not part of this data and is left untouched."""
+        entries = (
+            [dict(item) for item in tokens if isinstance(item, dict)]
+            if isinstance(tokens, list)
+            else []
+        )
+        self._api_tokens = entries
+        self.api_table.setRowCount(len(entries))
+        for index, token in enumerate(entries):
+            revoked = bool(token.get("revoked_at"))
+            expiry, state = _api_expiry_view(token.get("expires_at"))
+            if revoked:
+                state = "已吊销"
+            scope = SCOPE_LABELS.get(
+                str(token.get("scope") or ""), str(token.get("scope") or "")
+            )
+            cells = (
+                str(token.get("prefix") or ""),
+                scope,
+                expiry,
+                state,
+                _api_last_used_view(token.get("last_used_at")),
+                str(int(token.get("use_count") or 0)),
+            )
+            for column, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.api_table.setItem(index, column, item)
+            button = QPushButton("吊销")
+            button.setEnabled(not revoked)
+            button.setToolTip("立即吊销；该令牌的下一个请求会收到 401。")
+            token_id = str(token.get("id") or "")
+            button.clicked.connect(
+                lambda _checked=False, wanted=token_id: self._revoke_api_token(wanted)
+            )
+            holder = QWidget()
+            holder.setLayout(QHBoxLayout())
+            holder.layout().setContentsMargins(0, 0, 0, 0)
+            holder.layout().addWidget(button)
+            holder.layout().addStretch()
+            self.api_table.setCellWidget(index, 6, holder)
+
+    def _create_api_token(self) -> None:
+        """Submit one light create request.  The reply is the only place the plaintext appears."""
+        name = self.api_name.text().strip()
+        if not name:
+            self.window.statusBar().showMessage("请先给令牌起个名字，方便以后分辨。", 6000)
+            self.api_name.setFocus()
+            return
+        self.window.run_light(
+            "api_token_create",
+            name=name,
+            scope=self.api_scope.currentData(),
+            validity=self.api_validity.currentData(),
+        )
+
+    def _on_api_toggled(self, checked: bool) -> None:
+        """Persist the switch and start/stop the listener now."""
+        if self._filling_api:
+            return
+        # Heavy on purpose: the operation owns the socket's lifecycle.  The pane's checkbox stays
+        # where the user put it until the status reply reconciles it.
+        self.window.run_heavy("api_set_enabled", enabled=bool(checked))
+
+    def _revoke_api_token(self, token_id: str) -> None:
+        if not token_id:
+            return
+        self.window.run_light("api_token_revoke", token_id=token_id)
+
+    def _copy_api_url(self) -> None:
+        text = self.api_url_value.text().strip()
+        if not text.startswith("http"):
+            return
+        QApplication.clipboard().setText(text)
+        self.window.statusBar().showMessage("API 地址已复制到剪贴板。", 5000)
+
+    def _copy_api_plaintext(self) -> None:
+        text = self.api_plaintext.text()
+        if not text:
+            return
+        QApplication.clipboard().setText(text)
+        self.window.statusBar().showMessage("令牌已复制到剪贴板；请妥善保管。", 8000)
 
     def watch_folder_value(self) -> str:
         return self.watch_folder.text().strip()

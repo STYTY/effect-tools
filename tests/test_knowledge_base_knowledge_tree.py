@@ -65,7 +65,12 @@ def env(tmp_path: Path) -> Iterator[tuple[BackendService, Path]]:
     write(docs / "meetings" / "review.md", FLAT)
     service = BackendService(str(tmp_path / "tree.db"))
     service.db.set_meta("agent_queue", str(tmp_path / "queue"))
-    _run(service, "import", roots=[str(docs)], no_embed=True)
+    # Import analyses automatically since the "never left unanalysed" fix. This fixture is the
+    # deliberate exception: two tests below are about the *unanalysed* state (a library imported
+    # before analysis, or one whose owner turned the automatic pass off), so they opt out here and
+    # call ``analyze`` themselves where they want facets. The default-on behaviour is asserted in
+    # test_knowledge_base_sections.py::test_import_analyses_automatically.
+    _run(service, "import", roots=[str(docs)], no_embed=True, auto_analyze=False)
     try:
         yield service, docs
     finally:

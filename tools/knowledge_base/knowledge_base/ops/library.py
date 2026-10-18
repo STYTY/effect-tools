@@ -35,6 +35,15 @@ class LibraryOps:
         totals["db_bytes"] = self.db_path.stat().st_size if self.db_path.exists() else 0
         totals["vectors"] = bool(self.db.vec_enabled)
         totals["model_id"] = self.model_id
+        # Whether an import analyses automatically. Read here (the light stats query the window
+        # already sends) rather than in a request of its own, so the settings checkbox has a value
+        # without adding another round trip at start-up.
+        totals["auto_analyze"] = str(self.db.get_meta("auto_analyze") or "1").strip().lower() not in (
+            "0",
+            "false",
+            "off",
+            "no",
+        )
         return totals
 
     @op("list_sources")

@@ -15,6 +15,7 @@ Layout decisions
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -26,7 +27,14 @@ from typing import Iterable, Sequence
 
 from knowledge_base.textutil import to_grams
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 8
+
+#: ``collection_seeds.kind`` values. A *sample* is an example snippet of the category (the
+#: few-shot prototype the classifier was built around); a *description* is one sentence saying what
+#: the category collects ("本类收：部署步骤、回滚流程、值班手册"). Both are prototype text, which is
+#: exactly what lets a brand-new library with zero samples still get sensible filing suggestions.
+SEED_SAMPLE = "sample"
+SEED_DESCRIPTION = "description"
 
 #: Which extractor produced the facet rows. Stored per chunk in ``chunk_analysis`` so a future
 #: change to the rules can invalidate old analysis *deliberately*: bump this string and every
@@ -149,6 +157,9 @@ CREATE TABLE IF NOT EXISTS collection_seeds(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
   text TEXT NOT NULL,
+  -- v6: 'sample' (an example snippet) or 'description' (what this category collects). Old rows
+  -- default to 'sample', so an upgraded database keeps its existing seeds as samples unchanged.
+  kind TEXT NOT NULL DEFAULT 'sample',
   created_at TEXT NOT NULL,
   UNIQUE(collection_id, text)
 );
@@ -212,6 +223,81 @@ CREATE TABLE IF NOT EXISTS chunk_analysis(
   engine_version TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_chunk_analysis_engine ON chunk_analysis(engine_version);
+
+-- v7: the agent staging area. Everything an agent produces lands here first and is applied item
+-- by item only when the user accepts it - the live tables (chunk_facets, document_collections,
+-- content_locks) are never written by absorption. It is a git-shaped review queue:
+--
+--   staged_batches   one absorption (one task package, or one live agent pass)
+--   staged_changes   one atomic proposal, addressed at (doc_id, chunk_id) and carrying the
+--                    state: pending | accepted | rejected | already_present | stale
+--   staged_rejections a remembered "no" keyed by a stable fingerprint, so re-absorbing the same
+--                    task does not re-propose what the user already refused
+--
+-- `chunk_id = 0` means document-level (a summary, a new category). It is NOT NULL on purpose:
+-- SQLite treats NULLs as distinct in a UNIQUE key, which would let the same document-level item
+-- be staged twice.
+CREATE TABLE IF NOT EXISTS staged_batches(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'agent',
+  created_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending'
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_staged_batches_task ON staged_batches(task_id);
+CREATE TABLE IF NOT EXISTS staged_changes(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_id INTEGER NOT NULL REFERENCES staged_batches(id) ON DELETE CASCADE,
+  doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  chunk_id INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL,
+  dimension TEXT NOT NULL DEFAULT '',
+  value TEXT NOT NULL,
+  score REAL NOT NULL DEFAULT 1.0,
+  before TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'pending',
+  fingerprint TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(batch_id, doc_id, chunk_id, kind, dimension, value)
+);
+CREATE INDEX IF NOT EXISTS idx_staged_changes_state ON staged_changes(state, kind);
+CREATE INDEX IF NOT EXISTS idx_staged_changes_doc ON staged_changes(doc_id);
+CREATE TABLE IF NOT EXISTS staged_rejections(
+  fingerprint TEXT PRIMARY KEY,
+  reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+-- v8: the local HTTP API's credentials and access log. Tokens are stored as a SHA-256 digest only;
+-- the plaintext is returned once by SqliteTokenStore.create and never written here. Revoked and
+-- expired rows are kept on purpose (the checker has to be able to say *why* a token was refused),
+-- and ``bound_task_id`` is reserved for the phase-2 per-task tokens. The audit table is append-only:
+-- one row per HTTP request, including the 401s that never authenticated.
+CREATE TABLE IF NOT EXISTS api_tokens(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'annotate',
+  prefix TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  expires_at TEXT,
+  revoked_at TEXT,
+  bound_task_id TEXT,
+  last_used_at TEXT,
+  use_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens(token_hash);
+CREATE TABLE IF NOT EXISTS api_audit(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at TEXT NOT NULL,
+  endpoint TEXT NOT NULL,
+  method TEXT NOT NULL,
+  status INTEGER NOT NULL,
+  scope TEXT,
+  token_id TEXT,
+  bytes INTEGER NOT NULL DEFAULT 0,
+  ms REAL NOT NULL DEFAULT 0
+);
 """
 
 
@@ -381,6 +467,12 @@ class Database:
                 self._migrate_analysis_v3_locked()
             if stored < 5:
                 self._migrate_analysis_state_v5_locked()
+            if stored < 6:
+                self._migrate_seed_kinds_v6_locked()
+            if stored < 7:
+                self._migrate_staging_v7_locked()
+            if stored < 8:
+                self._migrate_api_v8_locked()
             self._conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -445,6 +537,60 @@ class Database:
              GROUP BY f.chunk_id
             """,
             (ENGINE_VERSION,),
+        )
+
+    def _migrate_seed_kinds_v6_locked(self) -> None:
+        """v5 -> v6: give ``collection_seeds`` a ``kind`` column.
+
+        The column is what separates an *example* snippet from a category *description*; both are
+        prototype text, but only the description is unique per category and needs to be labelled
+        as such in the UI. Nothing is copied: the ``DEFAULT 'sample'`` on the added column is what
+        stamps every existing row, so an upgraded database keeps all of its seeds and keeps using
+        them as samples.
+
+        Guarded by ``PRAGMA table_info`` rather than by the version alone, because a database
+        already stamped v6 (or one whose migration was interrupted right after the ALTER) must
+        not fail the next open with "duplicate column name".
+        """
+        columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(collection_seeds)").fetchall()
+        }
+        if "kind" not in columns:
+            self._conn.execute(
+                "ALTER TABLE collection_seeds ADD COLUMN kind TEXT NOT NULL DEFAULT 'sample'"
+            )
+
+    def _migrate_staging_v7_locked(self) -> None:
+        """v6 -> v7: add the agent staging tables.
+
+        The three tables are new and empty (``IF NOT EXISTS`` in :data:`_SCHEMA` already created
+        them), so nothing is copied and **no existing facet is removed**: everything an older
+        version absorbed directly stays exactly as it was. Only *future* agent output goes through
+        staging, which is what keeps an upgrade from re-opening decisions the user already lived
+        with.
+        """
+        # A cheap write that proves the tables are usable, so a broken schema fails here rather
+        # than at the first absorption. Row count stays zero.
+        self._conn.execute("SELECT COUNT(*) FROM staged_changes").fetchone()
+
+    def _migrate_api_v8_locked(self) -> None:
+        """v7 -> v8: add the API token and audit tables.
+
+        Both tables are new and empty, and :data:`_SCHEMA` has already created them with
+        ``IF NOT EXISTS``. There is **no data migration**: no existing row can become a token, and
+        the access log has no history to backfill. The step is deliberately idempotent on both
+        paths - a fresh database runs it with two empty tables, and an upgraded one runs it with
+        two tables it has just gained - so an interrupted open can simply be retried.
+
+        The token index is re-asserted here even though the schema script creates it: a database
+        that was stamped v7 while a hand-edited schema lacked the index would otherwise never get
+        it. ``IF NOT EXISTS`` makes the duplicate a no-op.
+        """
+        self._conn.execute("SELECT COUNT(*) FROM api_tokens").fetchone()
+        self._conn.execute("SELECT COUNT(*) FROM api_audit").fetchone()
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens(token_hash)"
         )
 
     def _setup_vectors(self, dim: int | None) -> None:
@@ -791,6 +937,23 @@ class Database:
 
     def all_documents(self, *, status: str = "active") -> list[DocumentRow]:
         rows = self.query("SELECT * FROM documents WHERE status=? ORDER BY abs_path", (status,))
+        return [self._to_document(row) for row in rows]
+
+    def recently_touched_documents(
+        self, source_id: int, *, since: str, limit: int = 5
+    ) -> list[DocumentRow]:
+        """Documents of one source whose ``last_seen`` is at or after ``since``, newest first.
+
+        ``last_seen`` is only rewritten when a sync actually adds/updates/renames a document (a
+        skipped file is never touched), so this is a cheap "what did the import just change" query.
+        It is how the post-import task package is bounded to the documents that changed instead of
+        re-exporting the whole source.
+        """
+        rows = self.query(
+            "SELECT * FROM documents WHERE source_id = ? AND status = 'active' AND last_seen >= ? "
+            "ORDER BY last_seen DESC, rel_path LIMIT ?",
+            (int(source_id), str(since), int(limit)),
+        )
         return [self._to_document(row) for row in rows]
 
     @staticmethod
@@ -1347,6 +1510,37 @@ class Database:
             (int(doc_id), int(limit)),
         )
 
+    def facets_with_chunks_for_document(self, doc_id: int, *, limit: int = 400) -> list[sqlite3.Row]:
+        """The document's facets **plus** where each one sits: chunk id, ordinal and heading path.
+
+        The document view needs this to show a section's topic next to that section instead of a
+        flat list: ``topic`` facets are attached to the section's own chunk, so ``heading_path`` is
+        what turns "一句话主题" into "某小节：一句话主题". ``facets_for_document`` cannot carry the
+        heading because it groups by (dimension, value) across chunks.
+        """
+        return self.query(
+            """
+            SELECT f.dimension, f.value, f.score, f.chunk_id,
+                   c.ordinal AS ordinal, c.heading_path AS heading_path
+              FROM chunk_facets f
+              JOIN chunks c ON c.id = f.chunk_id
+             WHERE f.doc_id = ?
+             ORDER BY c.ordinal, f.dimension, f.value
+             LIMIT ?
+            """,
+            (int(doc_id), int(limit)),
+        )
+
+    def chunk_ids_for_document(self, doc_id: int) -> set[int]:
+        """The chunk ids that genuinely belong to a document.
+
+        Used to refuse an agent's ``sections`` entry that names a chunk id from another document:
+        an id is just a number in JSON, and attributing a topic to the wrong section is a silent
+        data-corruption bug rather than a visible failure.
+        """
+        rows = self.query("SELECT id FROM chunks WHERE doc_id = ?", (int(doc_id),))
+        return {int(row["id"]) for row in rows}
+
     def facets_across_documents(
         self,
         *,
@@ -1469,12 +1663,40 @@ class Database:
 
     # seeds -----------------------------------------------------------------
 
-    def add_seed(self, collection_id: int, text: str) -> None:
+    def add_seed(self, collection_id: int, text: str, kind: str = SEED_SAMPLE) -> None:
+        """Register one prototype text for a collection.
+
+        ``kind`` is ``sample`` for an example snippet and ``description`` for the one-line statement
+        of what the category collects. Both live in the same table because the filing classifier
+        treats both as prototype text - the distinction is for the user and the UI, not for the
+        maths.
+        """
         with self._lock:
             self._conn.execute(
-                "INSERT OR IGNORE INTO collection_seeds(collection_id, text, created_at) VALUES (?, ?, ?)",
-                (int(collection_id), str(text).strip(), utc_now()),
+                "INSERT OR IGNORE INTO collection_seeds(collection_id, text, kind, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (int(collection_id), str(text).strip(), str(kind or SEED_SAMPLE), utc_now()),
             )
+            self._conn.commit()
+
+    def set_description(self, collection_id: int, text: str) -> None:
+        """Replace a collection's description (one per collection), keeping its samples.
+
+        Replace rather than add: a description is a property of the category, and two of them would
+        both become prototype text while the UI could only show one.
+        """
+        cleaned = str(text or "").strip()
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM collection_seeds WHERE collection_id = ? AND kind = ?",
+                (int(collection_id), SEED_DESCRIPTION),
+            )
+            if cleaned:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO collection_seeds(collection_id, text, kind, created_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (int(collection_id), cleaned, SEED_DESCRIPTION, utc_now()),
+                )
             self._conn.commit()
 
     def remove_seed(self, seed_id: int) -> None:
@@ -1484,11 +1706,24 @@ class Database:
 
     def seeds_for_collection(self, collection_id: int) -> list[sqlite3.Row]:
         return self.query(
-            "SELECT id, text, created_at FROM collection_seeds WHERE collection_id = ? ORDER BY id",
+            "SELECT id, text, kind, created_at FROM collection_seeds "
+            "WHERE collection_id = ? ORDER BY kind DESC, id",
             (int(collection_id),),
         )
 
+    def description_for_collection(self, collection_id: int) -> str:
+        rows = self.query(
+            "SELECT text FROM collection_seeds WHERE collection_id = ? AND kind = ? LIMIT 1",
+            (int(collection_id), SEED_DESCRIPTION),
+        )
+        return str(rows[0]["text"]) if rows else ""
+
     def all_seeds(self) -> dict[int, list[str]]:
+        """Every prototype text, samples and descriptions alike.
+
+        Deliberately not filtered to ``kind='sample'``: the whole point of a description is that a
+        fresh library with zero samples still has something to compare a document against.
+        """
         rows = self.query("SELECT collection_id, text FROM collection_seeds ORDER BY collection_id, id")
         grouped: dict[int, list[str]] = {}
         for row in rows:
@@ -1496,16 +1731,59 @@ class Database:
         return grouped
 
     def agent_labels_for_document(self, doc_id: int) -> list[tuple[str, float]]:
-        """Classification the agent proposed for a document: ``[(label, score)]``."""
+        """Classification the agent proposed for a document: ``[(label, score)]``.
+
+        Current rows are ``("label", <name>, <score>)`` - the name in ``value``, the confidence in
+        the numeric ``score`` column. The older shape (``dimension='label:<name>'`` with the score
+        formatted into ``value``) is still read so a database absorbed before the fix keeps
+        contributing its judgement instead of silently losing it.
+
+        ``MAX(score)`` per label, not every row: section-level labels live on the section's own
+        chunk, so one document can legitimately carry the same label on five sections. Summing
+        those would let a long document outvote its own evidence and could push a fused score above
+        1; the strongest single mention is the honest summary of "how strongly does the agent think
+        this document belongs here".
+        """
         rows = self.query(
-            "SELECT dimension, score FROM chunk_facets "
-            "WHERE doc_id = ? AND dimension LIKE 'label:%' ORDER BY score DESC",
+            "SELECT dimension, value, score FROM chunk_facets "
+            "WHERE doc_id = ? AND (dimension = 'label' OR dimension LIKE 'label:%')",
             (int(doc_id),),
         )
-        return [(str(row["dimension"])[6:], float(row["score"])) for row in rows]
+        best: dict[str, float] = {}
+        for row in rows:
+            dimension = str(row["dimension"])
+            if dimension == "label":
+                label = str(row["value"])
+            else:  # legacy: the label name is the dimension suffix
+                label = dimension[6:]
+            if not label:
+                continue
+            best[label] = max(best.get(label, 0.0), float(row["score"]))
+        return sorted(best.items(), key=lambda item: (-item[1], item[0]))
 
     def seed_counts(self) -> dict[int, int]:
-        rows = self.query("SELECT collection_id, COUNT(*) AS total FROM collection_seeds GROUP BY collection_id")
+        """Sample seeds per collection - descriptions are **not** samples.
+
+        ``collection_seeds`` holds two kinds of prototype text: examples (``SEED_SAMPLE``) and the
+        one-line category description (``SEED_DESCRIPTION``). They are separate counts everywhere
+        else (``description_counts``, the tree label ``种子2`` / ``说明``), and the analysis report
+        distinguishes ``seed_samples`` from ``seed_descriptions``; counting a description as a
+        sample made a brand-new category claim a sample it never had.
+        """
+        rows = self.query(
+            "SELECT collection_id, COUNT(*) AS total FROM collection_seeds "
+            "WHERE kind = ? GROUP BY collection_id",
+            (SEED_SAMPLE,),
+        )
+        return {int(row["collection_id"]): int(row["total"]) for row in rows}
+
+    def description_counts(self) -> dict[int, int]:
+        """How many descriptions each collection has (0 or 1 in practice) - the UI's "说明" mark."""
+        rows = self.query(
+            "SELECT collection_id, COUNT(*) AS total FROM collection_seeds "
+            "WHERE kind = ? GROUP BY collection_id",
+            (SEED_DESCRIPTION,),
+        )
         return {int(row["collection_id"]): int(row["total"]) for row in rows}
 
     # suggestions -----------------------------------------------------------
@@ -1545,6 +1823,21 @@ class Database:
             (str(status), int(limit)),
         )
 
+    def suggestions_for_document(self, doc_id: int, *, status: str = "pending") -> list[sqlite3.Row]:
+        """This document's suggestions, best first - the document view's 「建议分类」 line."""
+        return self.query(
+            """
+            SELECT s.id, s.document_id, s.collection_id, s.score, s.method,
+                   c.name AS collection_name
+              FROM filing_suggestions s
+              JOIN collections c ON c.id = s.collection_id
+             WHERE s.document_id = ? AND s.status = ?
+             ORDER BY s.score DESC, c.name
+             LIMIT 5
+            """,
+            (int(doc_id), str(status)),
+        )
+
     def set_suggestion_status(self, suggestion_ids: Sequence[int], status: str) -> int:
         wanted = [int(item) for item in suggestion_ids]
         if not wanted:
@@ -1566,6 +1859,221 @@ class Database:
             cursor = self._conn.execute(sql)
             self._conn.commit()
         return cursor.rowcount or 0
+
+    # staging (v7) ----------------------------------------------------------
+
+    #: ``staged_changes.kind`` values. They are the vocabulary the review surface groups by.
+    STAGED_KINDS = (
+        "summary",
+        "tag",
+        "entity",
+        "topic",
+        "label",
+        "new_label",
+        "content",
+    )
+
+    def staged_batch(self, task_id: str, *, source: str = "agent") -> int:
+        """The batch for one absorption: reused when the same task is staged twice.
+
+        One batch per task makes re-absorbing a task (after a crash, or after fixing a result file)
+        add to the same review group instead of creating a second one with the same items.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id FROM staged_batches WHERE task_id = ?", (str(task_id),)
+            ).fetchone()
+            if row is not None:
+                return int(row["id"])
+            cursor = self._conn.execute(
+                "INSERT INTO staged_batches(task_id, source, created_at) VALUES (?, ?, ?)",
+                (str(task_id), str(source), utc_now()),
+            )
+            self._conn.commit()
+            return int(cursor.lastrowid)
+
+    @staticmethod
+    def staged_fingerprint(doc_id: int, chunk_id: int, kind: str, dimension: str, value: str) -> str:
+        """Stable identity of one proposed change, independent of the batch it arrived in.
+
+        This is what makes "I already rejected that" survive a second absorption of the same task,
+        and it is deliberately *not* the row id or a task id.
+        """
+        return hashlib.sha256(
+            f"{int(doc_id)}:{int(chunk_id)}:{kind}:{dimension}:{value}".encode("utf-8")
+        ).hexdigest()
+
+    def rejection_remembered(self, fingerprint: str) -> bool:
+        rows = self.query(
+            "SELECT 1 AS found FROM staged_rejections WHERE fingerprint = ?", (str(fingerprint),)
+        )
+        return bool(rows)
+
+    def remember_rejection(self, fingerprint: str, *, reason: str = "") -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO staged_rejections(fingerprint, reason, created_at) "
+                "VALUES (?, ?, ?)",
+                (str(fingerprint), str(reason), utc_now()),
+            )
+            self._conn.commit()
+
+    def clear_staged_rejections(self) -> int:
+        """「重新考虑」: forget every refusal so the next absorption may propose them again."""
+        with self._lock:
+            cursor = self._conn.execute("DELETE FROM staged_rejections")
+            self._conn.commit()
+        return cursor.rowcount or 0
+
+    def facet_exists(self, chunk_id: int, dimension: str, value: str) -> bool:
+        rows = self.query(
+            "SELECT 1 AS found FROM chunk_facets WHERE chunk_id = ? AND dimension = ? AND value = ?",
+            (int(chunk_id), str(dimension), str(value)),
+        )
+        return bool(rows)
+
+    def add_facet_if_missing(
+        self,
+        *,
+        chunk_id: int,
+        doc_id: int,
+        dimension: str,
+        value: str,
+        score: float = 1.0,
+        source: str = "agent",
+    ) -> bool:
+        """Write one accepted facet. Returns False when it was already there (a no-op)."""
+        if self.facet_exists(chunk_id, dimension, value):
+            return False
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO chunk_facets
+                    (chunk_id, doc_id, dimension, value, score, source, span_start, span_end, analyzed_at)
+                VALUES (?, ?, ?, ?, ?, ?, -1, -1, ?)
+                """,
+                (int(chunk_id), int(doc_id), str(dimension), str(value), float(score), str(source), utc_now()),
+            )
+            self._conn.commit()
+        return True
+
+    def stage_change(
+        self,
+        *,
+        batch_id: int,
+        doc_id: int,
+        chunk_id: int,
+        kind: str,
+        dimension: str,
+        value: str,
+        score: float = 1.0,
+        before: str = "",
+        already_present: bool = False,
+    ) -> str:
+        """Stage one atomic change. Returns ``staged`` / ``already_present`` / ``remembered``.
+
+        * ``already_present`` is passed by the caller, which is the only layer that knows how to
+          look at the target (a facet row, an existing collection). It is recorded as a state, not
+          dropped: the review surface shows it greyed so "the agent agreed with what is there" is
+          visible instead of looking like the item vanished.
+        * a fingerprint in ``staged_rejections`` is skipped entirely (``remembered``): the user
+          already said no to exactly this change and must not be asked again.
+        """
+        fingerprint = self.staged_fingerprint(doc_id, chunk_id, kind, dimension, value)
+        if self.rejection_remembered(fingerprint):
+            return "remembered"
+        state = "already_present" if already_present else "pending"
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO staged_changes
+                    (batch_id, doc_id, chunk_id, kind, dimension, value, score, before, state,
+                     fingerprint, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(batch_id),
+                    int(doc_id),
+                    int(chunk_id),
+                    str(kind),
+                    str(dimension),
+                    str(value),
+                    float(score),
+                    str(before),
+                    state,
+                    fingerprint,
+                    utc_now(),
+                ),
+            )
+            self._conn.commit()
+        return "already_present" if already_present else "staged"
+
+    def staged_items(
+        self, *, batch_id: int | None = None, states: Sequence[str] | None = None
+    ) -> list[sqlite3.Row]:
+        """Staged changes joined with their document/chunk context, for the review surface."""
+        wanted = [str(item) for item in (states or []) if str(item)]
+        clauses = []
+        params: list[object] = []
+        if batch_id is not None:
+            clauses.append("c.batch_id = ?")
+            params.append(int(batch_id))
+        if wanted:
+            clauses.append(f"c.state IN ({','.join('?' for _ in wanted)})")
+            params.extend(wanted)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        return self.query(
+            f"""
+            SELECT c.id, c.batch_id, c.doc_id, c.chunk_id, c.kind, c.dimension, c.value,
+                   c.score, c.before, c.state, c.fingerprint, c.created_at,
+                   d.title AS document_title, d.rel_path,
+                   ch.heading_path AS heading_path, ch.ordinal AS ordinal,
+                   b.task_id AS task_id
+              FROM staged_changes c
+              JOIN documents d ON d.id = c.doc_id
+              JOIN staged_batches b ON b.id = c.batch_id
+              LEFT JOIN chunks ch ON ch.id = c.chunk_id
+             {where}
+             ORDER BY d.title, c.doc_id, c.kind, c.dimension, c.value, c.id
+            """,
+            tuple(params),
+        )
+
+    def staged_state_counts(self) -> dict[str, int]:
+        rows = self.query(
+            "SELECT kind, state, COUNT(*) AS total FROM staged_changes GROUP BY kind, state"
+        )
+        result: dict[str, int] = {}
+        for row in rows:
+            key = f"{row['kind']}:{row['state']}"
+            result[key] = int(row["total"])
+        return result
+
+    def set_staged_state(self, ids: Sequence[int], state: str) -> int:
+        wanted = [int(item) for item in ids]
+        if not wanted:
+            return 0
+        placeholders = ",".join("?" for _ in wanted)
+        with self._lock:
+            cursor = self._conn.execute(
+                f"UPDATE staged_changes SET state = ? WHERE id IN ({placeholders})",
+                (str(state), *wanted),
+            )
+            self._conn.commit()
+        return cursor.rowcount or 0
+
+    def close_batch_if_reviewed(self, batch_id: int) -> None:
+        """Mark a batch ``reviewed`` once it has no pending item left (a display state only)."""
+        rows = self.query(
+            "SELECT COUNT(*) AS pending FROM staged_changes WHERE batch_id = ? AND state = 'pending'",
+            (int(batch_id),),
+        )
+        if rows and int(rows[0]["pending"]) == 0:
+            with self._lock:
+                self._conn.execute(
+                    "UPDATE staged_batches SET status = 'reviewed' WHERE id = ?", (int(batch_id),)
+                )
+                self._conn.commit()
 
     # classifier heads ------------------------------------------------------
 

@@ -18,11 +18,15 @@ from __future__ import annotations
 #: from guessing: the op returns exactly these strings.
 METHOD_NOTES = {
     "no-seeds": (
-        "没有生成归档建议：还没有任何分类填写「种子文本」。\n"
-        "归档建议 = 文档与种子示例的相似度，没有种子就没有参照物。\n"
-        "在分类上点右键 →「添加种子文本…」，每类写 2–5 条，再点一次「智能梳理」。"
+        "没有生成归档建议：还没有任何分类填写「种子文本」或「分类说明」。\n"
+        "归档建议 = 文档与这些文字相似度比较，没有参照物就没有建议。\n"
+        "在分类上点右键 →「添加种子文本…」或「分类说明…」（一句「本类收：…」即可），"
+        "再点一次「智能梳理」。"
     ),
     "no-model": "没有生成归档建议：语义模型尚未加载，点右上角模型胶囊一键加载后重试。",
+    #: The import path deliberately skips filing when it also skipped embedding; saying so is
+    #: better than a bare zero that looks like a classifier refusal.
+    "skipped": "本次没有计算归档建议（导入时跳过了向量化）。点「智能梳理」可单独补算。",
     "needs-2-collections": (
         "没有生成归档建议：只有 1 个分类有种子，至少要 2 个分类才能比较归属。\n"
         "给另一个分类也点右键 →「添加种子文本…」，再点一次「智能梳理」。"
@@ -120,15 +124,73 @@ class AnalysisMixin:
         )
 
     def _render_facets(self, payload: dict) -> None:
-        """Show the selected document's extracted facets under the preview."""
+        """Show the selected document's extracted facets under the preview.
+
+        Two additions over the flat dimension line, both about *understanding the document* rather
+        than listing keywords:
+
+        * **章节主题** - the agent's one-line topic per section, in reading order. The topics are
+          stored on the section's own chunk, so this is the only view that can say *which* part of
+          the document is about what.
+        * **建议分类** - the filing verdict with its confidence. When the classifier abstained the
+          line says 「置信度不足，未给出建议」 explicitly: a blank there is indistinguishable from
+          "the feature did not run", which is exactly what made the old behaviour feel broken.
+        """
+        facets = (payload or {}).get("facets") or []
+        topics = [item for item in facets if item.get("dimension") == "topic"]
+        self._render_section_topics(topics)
+
         grouped: dict[str, list[str]] = {}
-        for facet in (payload or {}).get("facets") or []:
-            grouped.setdefault(facet["dimension"], []).append(facet["value"])
-        if not grouped:
-            self.facets_label.setText("")
-            return
+        for facet in facets:
+            dimension = str(facet.get("dimension") or "")
+            if dimension in ("topic", "label"):
+                continue  # shown as 章节主题 / 建议分类, not as generic dimension values
+            grouped.setdefault(dimension, []).append(str(facet.get("value") or ""))
         parts = []
         for dimension in sorted(grouped, key=lambda name: (-len(grouped[name]), name))[:6]:
             values = "、".join(grouped[dimension][:4])
             parts.append(f"{dimension}: {values}")
-        self.facets_label.setText("抽取维度 · " + "   |   ".join(parts))
+        facets_line = "抽取维度 · " + "   |   ".join(parts) if parts else ""
+        suggestion = self._filing_line((payload or {}).get("filing") or {})
+        self.facets_label.setText("\n".join(part for part in (facets_line, suggestion) if part))
+
+    def _render_section_topics(self, topics: list) -> None:
+        """Fill the section-topic line above the document, or hide it when there is nothing."""
+        label = getattr(self, "sections_label", None)
+        if label is None:
+            return
+        ordered = sorted(
+            topics,
+            key=lambda item: (int(item.get("ordinal") or 0), int(item.get("chunk_id") or 0)),
+        )
+        parts = []
+        for item in ordered[:10]:
+            heading = str(item.get("heading_path") or "").split(" > ")[-1].strip()
+            value = str(item.get("value") or "").strip()
+            if not value:
+                continue
+            parts.append(f"{heading}：{value}" if heading else value)
+        if not parts:
+            label.setText("")
+            label.setVisible(False)
+            return
+        text = "章节主题 · " + "   |   ".join(parts)
+        if len(ordered) > 10:
+            text += f"   …（共 {len(ordered)} 节）"
+        label.setText(text)
+        label.setToolTip(text)
+        label.setVisible(True)
+
+    @staticmethod
+    def _filing_line(filing: dict) -> str:
+        """One line: a suggestion with its confidence, or the explicit abstention."""
+        state = str((filing or {}).get("state") or "")
+        if state == "suggested":
+            name = (filing or {}).get("collection_name") or "未知分类"
+            score = float((filing or {}).get("score") or 0.0)
+            return f"建议分类 · {name}（置信度 {score:.2f}）"
+        if state == "abstained":
+            margin = (filing or {}).get("min_margin")
+            suffix = f"（最小分差 {float(margin):.4f}）" if margin is not None else ""
+            return "建议分类 · " + ABSTAIN_MESSAGE + suffix
+        return "建议分类 · 暂无（点「智能梳理」或给分类写说明 / 种子后再试）"

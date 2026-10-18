@@ -165,7 +165,7 @@ class SuggestionsMixin:
             hint.setText(
                 ""
                 if suggestions
-                else "暂无归档建议：需要先给分类添加「种子文本」，再点「智能梳理」。"
+                else "暂无归档建议：先给分类写「种子文本」或「分类说明」，再点「智能梳理」。"
             )
         if getattr(self, "suggestion_list", None) is None:
             return

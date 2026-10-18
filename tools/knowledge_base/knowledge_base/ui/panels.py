@@ -15,7 +15,7 @@ presentation, which is why they live with the widget builders rather than with a
 from __future__ import annotations
 
 from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QTextBrowser,
@@ -63,8 +64,63 @@ SUGGESTION_CONFIRM_ABOVE = 20
 #: do not fit in one line, and a second panel would cost more attention than the hints are worth.
 TREE_HINTS: tuple[str, ...] = (
     "提示：把检索结果拖到分类上即可归类；双击分类可重命名",
-    "提示：右键分类 →「添加种子文本…」，归档建议才会按你的分类给出结果",
+    "提示：右键分类 →「添加种子文本…」或「分类说明…」，归档建议才有参照",
     "提示：Ctrl+F 检索 · Esc 回到浏览 · F5 刷新 · Alt+←/→ 上一篇/下一篇",
+)
+
+#: 结构化: the Chinese name of every facet dimension the preview's structured area can show.
+#:
+#: The order is the contract the badge line and the groups are drawn in. The four semantic
+#: dimensions the phase-0 plan names come first (实体 / 标签 / 主题 / 摘要); 分类 follows because a
+#: label facet is the agent's filing verdict rather than a document fact, and the rule-extracted
+#: dimensions (关键词, 日期, 路径 …) keep the tail so replacing the old 抽取维度 line does not hide
+#: what the local analyser found. ``STRUCTURED_DIMENSION_LABELS`` is the lookup; dimensions that
+#: appear in the database but not here fall back to their raw name.
+STRUCTURED_DIMENSIONS: tuple[tuple[str, str], ...] = (
+    ("entity", "实体"),
+    ("tag", "标签"),
+    ("topic", "主题"),
+    ("summary", "摘要"),
+    ("label", "分类"),
+    ("keyword", "关键词"),
+    ("date", "日期"),
+    ("version", "版本"),
+    ("path", "路径"),
+    ("url", "链接"),
+    ("email", "邮箱"),
+    ("ip", "IP"),
+    ("size", "体积"),
+    ("percent", "百分比"),
+    ("command", "命令"),
+    ("marker", "标记"),
+    ("issue", "议题"),
+    ("hash", "哈希"),
+    ("identifier", "标识符"),
+)
+STRUCTURED_DIMENSION_LABELS = dict(STRUCTURED_DIMENSIONS)
+
+#: How many rows a collapsed group shows before 「查看全部」. The expanded groups live in a capped
+#: scroll area, so a document with 400 keyword facets cannot push the reading pane out of the window.
+STRUCTURED_ROWS_PER_GROUP = 5
+
+#: The empty state: a document that has never been analysed (or whose facets are all gone) says so
+#: instead of showing a blank line. Wording matches the two ways to get data (import / 智能梳理).
+STRUCTURED_EMPTY = "还没有结构化数据：导入后会自动分析，或点「智能梳理」"
+
+#: What a 出处 chip says when its target no longer exists (a re-import replaced the chunks, or a
+#: staged item's document was purged). A dead link is worse than an honest label.
+STRUCTURED_STALE = "出处已失效"
+
+#: A document-level item (a summary, a new category) has no section to point at.
+STRUCTURED_DOCUMENT = "§全文"
+
+#: Sources that mean "an agent/model judged this", and sources that mean "an embedding compared
+#: this". The ``document_facets`` reply in the current tree does not carry ``source`` (the query
+#: projects dimension/value/score/chunk/ordinal/heading only), so a row without one falls back to a
+#: bare number instead of guessing a label - see ``_facet_score_text``.
+STRUCTURED_CONFIDENCE_SOURCES = frozenset({"agent", "model", "llm", "classifier", "classify", "smart"})
+STRUCTURED_SIMILARITY_SOURCES = frozenset(
+    {"embedding", "vector", "semantic", "similarity", "prototype", "seed"}
 )
 
 #: The reading measure: the widest a line of body text is allowed to get, in px.
@@ -99,10 +155,10 @@ def suggestion_tooltip(count: int) -> str:
         return f"当前有 {count} 条待审阅的归档建议。点击逐条确认；建议不会自动生效。"
     return (
         "当前没有归档建议。两种可能：\n"
-        "1) 还没有给任何分类写「种子文本」——右键分类 →「添加种子文本…」，"
-        "归档建议就是拿文档与这些示例做相似度比较得出的；\n"
+        "1) 还没有给任何分类写「种子文本」或「分类说明」——右键分类 →「添加种子文本…」"
+        "或「分类说明…」，归档建议就是拿文档与这些文字做相似度比较得出的；\n"
         "2) 还没跑过「智能梳理」——建议是在梳理时算出来的，点一下即可。\n"
-        "（两个分类以上、各写 2–5 条种子，效果最好。）"
+        "（两个分类以上、各写 2–5 条种子或一句说明，效果最好。）"
     )
 
 
@@ -122,6 +178,9 @@ ACTION_ICONS: dict[str, str] = {
     "显示源码": "{ }",
     "显示渲染视图": "¶",
     "用系统默认程序打开": "↗",
+    # A four-pointed star: the conventional "assistant did something" mark, and a monochrome glyph
+    # that renders at 28 px (unlike an emoji, see the note above).
+    "AI 整理": "✦",
 }
 
 #: Width of an icon button. 28 px keeps the seven controls of the preview header plus a title
@@ -585,6 +644,19 @@ class PanelsMixin:
         )
         row.addWidget(self.export_button)
         self.buttons.append(self.export_button)
+        # 智能体队列: the inbox/outbox/history surface. A directory on disk is not a usable
+        # interface for a file protocol, so the queue is reachable from the toolbar (and from
+        # 设置) and shows which packages are waiting, which have results and what was absorbed.
+        self.queue_button = QPushButton("智能体队列")
+        self.queue_button.clicked.connect(self.open_agent_queue)
+        self.queue_button.setToolTip(
+            "打开智能体队列：\n"
+            "· 发件箱：已导出、等结果的 任务包\n"
+            "· 收件箱：智能体已写好结果、可以吸收的任务（吸收前会显示将暂存多少条）\n"
+            "· 已处理：吸收过的任务，留作审计"
+        )
+        row.addWidget(self.queue_button)
+        self.buttons.append(self.queue_button)
         add("刷新", self.refresh_all)
         self.refresh_button = self.buttons[-1]
         self.refresh_button.setToolTip("重新读取文档统计、分类、标签、建议数与提案数（F5）。")
@@ -965,7 +1037,7 @@ class PanelsMixin:
         steps = _WrappingLabel(
             "1. 点「添加文件夹」选择含 .md 的目录，导入后左侧会出现 📂 来源分类\n"
             "2. 中间栏可直接浏览与检索，右侧按 Notion 风格渲染整篇文档\n"
-            "3. 想自动归类：右键分类添加「种子文本」，再点「智能梳理」"
+            "3. 想自动归类：右键分类写「分类说明」或加「种子文本」，再点「智能梳理」"
         )
         steps.setObjectName("subtitleSmall")
         steps.setAlignment(Qt.AlignmentFlag.AlignLeft)
@@ -1106,9 +1178,67 @@ class PanelsMixin:
         self.lock_label = QLabel("")
         self.lock_label.setObjectName("subtitleSmall")
         self.lock_label.setVisible(False)
+        # Section-level topics the agent produced, one line, above the document: "回滚：先停流量".
+        # Hidden until there is something to say, so it costs no vertical space in the common case.
+        self.sections_label = QLabel("")
+        self.sections_label.setObjectName("subtitleSmall")
+        self.sections_label.setWordWrap(True)
+        self.sections_label.setVisible(False)
+        # 结构化: replacing the old single 抽取维度 line. The summary label (``facets_label`` - the
+        # attribute the harness and the help text know) keeps one line of counts and is always
+        # visible; the groups behind it are collapsed by default and remember their state for this
+        # session only (``_structured_expanded``/``_structured_show_all``; nothing is persisted).
+        self.structured_area = QFrame()
+        self.structured_area.setObjectName("structuredArea")
         self.facets_label = QLabel("")
         self.facets_label.setObjectName("subtitleSmall")
         self.facets_label.setWordWrap(True)
+        self.structured_toggle = QPushButton("展开")
+        self.structured_toggle.setObjectName("structuredToggle")
+        self.structured_toggle.setFlat(True)
+        self.structured_toggle.setFixedHeight(20)
+        self.structured_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.structured_toggle.setStyleSheet(
+            "QPushButton { color:#2563eb; border:none; background:transparent; padding:0 2px; }"
+        )
+        self.structured_toggle.setToolTip("展开文档的结构化信息（实体 / 标签 / 主题 / 摘要 …）。")
+        self.structured_toggle.setVisible(False)
+        self.structured_toggle.clicked.connect(self._toggle_structured)
+        # 建议分类 stays a separate line: it is the agent's filing verdict, not a facet value, and
+        # the help text has always promised this line in the document view.
+        self.filing_label = QLabel("")
+        self.filing_label.setObjectName("subtitleSmall")
+        self.filing_label.setWordWrap(True)
+        self.filing_label.setVisible(False)
+
+        self.structured_scroll = QScrollArea()
+        self.structured_scroll.setObjectName("structuredScroll")
+        self.structured_scroll.setWidgetResizable(True)
+        self.structured_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        # Capped: the groups scroll inside this area, so a long keyword list cannot squeeze the
+        # reading pane off the screen. The area itself is part of the column's layout (not a popup),
+        # so it stays anchored under the document and moves with it.
+        self.structured_scroll.setMaximumHeight(190)
+        self.structured_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.structured_scroll.setVisible(False)
+        self.structured_body = QWidget()
+        self.structured_body.setObjectName("structuredBody")
+        self.structured_groups_layout = QVBoxLayout(self.structured_body)
+        self.structured_groups_layout.setContentsMargins(0, 2, 0, 2)
+        self.structured_groups_layout.setSpacing(6)
+        self.structured_scroll.setWidget(self.structured_body)
+
+        summary_row = QHBoxLayout()
+        summary_row.setContentsMargins(0, 0, 0, 0)
+        summary_row.setSpacing(6)
+        summary_row.addWidget(self.facets_label, 1)
+        summary_row.addWidget(self.structured_toggle, 0, Qt.AlignmentFlag.AlignTop)
+        area_layout = QVBoxLayout(self.structured_area)
+        area_layout.setContentsMargins(0, 0, 0, 0)
+        area_layout.setSpacing(2)
+        area_layout.addLayout(summary_row)
+        area_layout.addWidget(self.filing_label)
+        area_layout.addWidget(self.structured_scroll)
 
         # The action row is icons + tooltips: six text buttons at 78 px each do not fit beside a
         # title in this column, which is exactly how the old row ended up squeezing the title to
@@ -1116,6 +1246,17 @@ class PanelsMixin:
         # full label because the harness reads the names, not the glyphs.
         previous = self._action_button("上一篇", lambda: self._step_document(-1))
         following = self._action_button("下一篇", lambda: self._step_document(1))
+        # 「AI 整理」 queues this document for the agent (or, with no agent, still runs the local
+        # extraction). It is the per-document counterpart of 导出任务包, placed where the document is.
+        # Resolved through ``getattr`` at click time: the preview panel is also composed into the
+        # code-copy harness with only ``PreviewMixin``, which has no queue action.
+        self.ai_button = self._action_button(
+            "AI 整理", lambda: getattr(self, "queue_current_document", lambda: None)()
+        )
+        self.ai_button.setToolTip(
+            "为当前文档生成一个智能体任务包（含小节编号），放入「智能体队列」等结果；\n"
+            "没配置智能体时也会先把本地抽取/归档建议跑一遍。"
+        )
         # Reviewing a chunk is what protects it from being overwritten by the next sync, so the
         # action lives next to the reading controls: you lock what you have just read. Repeated
         # clicks walk through the document, one chunk at a time.
@@ -1143,7 +1284,7 @@ class PanelsMixin:
 
         buttons = QHBoxLayout()
         buttons.setSpacing(4)
-        for button in (previous, following, self.lock_button, self.view_toggle, self.open_button):
+        for button in (previous, following, self.ai_button, self.lock_button, self.view_toggle, self.open_button):
             buttons.addWidget(button)
         buttons.addStretch(1)
 
@@ -1152,10 +1293,11 @@ class PanelsMixin:
         layout.setSpacing(8)
         layout.addLayout(header)
         layout.addLayout(controls)
+        layout.addWidget(self.sections_label)
         layout.addWidget(self.preview, 1)
         layout.addWidget(self.preview_info)
         layout.addWidget(self.lock_label)
-        layout.addWidget(self.facets_label)
+        layout.addWidget(self.structured_area)
         layout.addLayout(buttons)
         return panel
 
@@ -1230,6 +1372,503 @@ class PanelsMixin:
         if self.doc_title.text() != shown:
             self.doc_title.setText(shown)
         self.doc_title.setToolTip(full if shown != full else "")
+
+    # ------------------------------------------------------- 结构化 (structured facets)
+
+    def _clear_structured_area(self) -> None:
+        """Blank the structured area while a newly opened document's replies are in flight."""
+        label = getattr(self, "facets_label", None)
+        if label is not None:
+            label.setText("")
+            label.setToolTip("")
+        self._structured_facets = []
+        filing = getattr(self, "filing_label", None)
+        if filing is not None:
+            filing.setText("")
+            filing.setVisible(False)
+        toggle = getattr(self, "structured_toggle", None)
+        if toggle is not None:
+            toggle.setVisible(False)
+            toggle.setText("展开")
+        scroll = getattr(self, "structured_scroll", None)
+        if scroll is not None:
+            scroll.setVisible(False)
+        self._clear_structured_groups()
+
+    def _clear_structured_groups(self) -> None:
+        layout = getattr(self, "structured_groups_layout", None)
+        if layout is None:
+            return
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+
+    def _render_structured_area(self, payload: dict) -> None:
+        """Draw the collapsible 结构化 area from one ``document_facets`` reply.
+
+        The reply is what the library already stores: ``dimension``/``value``/``score`` plus the
+        ``chunk_id``/``ordinal``/``heading_path`` of the row's chunk. Nothing here is derived from
+        a second query - the 出处 chip needs only those three fields to jump.
+
+        Collapsed by default; the open/closed state and which groups were expanded with 查看全部 are
+        remembered on the window for this session (in memory, never persisted).
+        """
+        payload = payload if isinstance(payload, dict) else {}
+        raw = payload.get("facets") or []
+        facets = [item for item in raw if isinstance(item, dict)]
+        self._structured_facets = facets
+        label = getattr(self, "facets_label", None)
+        if label is None:
+            return
+        toggle = getattr(self, "structured_toggle", None)
+        scroll = getattr(self, "structured_scroll", None)
+        groups = self._structured_groups(facets)
+        if not facets:
+            label.setText(STRUCTURED_EMPTY)
+            label.setToolTip(
+                "这篇文档还没有抽取结果。导入时会自动做一轮规则抽取；"
+                "也可以点工具栏的「智能梳理」补跑（智能体的结果要逐条接受后才会出现在这里）。"
+            )
+            if toggle is not None:
+                toggle.setVisible(False)
+            if scroll is not None:
+                scroll.setVisible(False)
+            self._clear_structured_groups()
+            self._render_filing_line(payload, has_facets=False)
+            return
+
+        label.setText(self._structured_summary_text(groups))
+        label.setToolTip(
+            "结构化信息来自已入库的抽取结果；点「展开」按 实体 / 标签 / 主题 / 摘要 … 分组查看。"
+            "\n点每一行的「§章节名」可跳到正文里对应的文本块。"
+        )
+        if toggle is not None:
+            expanded = bool(getattr(self, "_structured_expanded", False))
+            toggle.setText("收起" if expanded else "展开")
+            toggle.setVisible(True)
+        self._rebuild_structured_groups(groups)
+        if scroll is not None:
+            scroll.setVisible(bool(getattr(self, "_structured_expanded", False)))
+        self._render_filing_line(payload, has_facets=True)
+
+    def _render_filing_line(self, payload: dict, *, has_facets: bool) -> None:
+        """The 建议分类 line under the badges (kept: it is the agent's verdict, not a facet row)."""
+        label = getattr(self, "filing_label", None)
+        if label is None:
+            return
+        filing = payload.get("filing") or {}
+        state = str((filing or {}).get("state") or "")
+        line_fn = getattr(self, "_filing_line", None)
+        text = ""
+        if callable(line_fn):
+            try:
+                text = str(line_fn(filing if isinstance(filing, dict) else {}))
+            except Exception:  # noqa: BLE001 - a filing line is cosmetic
+                text = ""
+        # With no facets and no verdict yet, the empty-state hint above already says what to do;
+        # a second "建议分类 · 暂无" would just repeat it.
+        if not has_facets and state == "unknown":
+            text = ""
+        label.setText(text)
+        label.setToolTip(text)
+        label.setVisible(bool(text))
+
+    def _structured_groups(self, facets: list[dict]) -> list[tuple[str, str, list[dict]]]:
+        """Group facets by dimension, de-duplicated by value, in the canonical display order.
+
+        A facet is stored per chunk, so the same keyword can legitimately arrive from three
+        chunks. The document view lists *facts*, not rows: the first occurrence (reading order)
+        wins, and its chunk is the one its 出处 chip points at.
+        """
+        grouped: dict[str, list[dict]] = {}
+        seen: set[tuple[str, str]] = set()
+        for facet in facets:
+            dimension = str(facet.get("dimension") or "").strip()
+            if not dimension:
+                continue
+            key = (dimension, str(facet.get("value") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            grouped.setdefault(dimension, []).append(facet)
+        ordered: list[str] = [dimension for dimension, _label in STRUCTURED_DIMENSIONS if dimension in grouped]
+        ordered.extend(dimension for dimension in grouped if dimension not in ordered)
+        return [
+            (dimension, STRUCTURED_DIMENSION_LABELS.get(dimension, dimension), grouped[dimension])
+            for dimension in ordered
+        ]
+
+    @staticmethod
+    def _structured_summary_text(groups: list[tuple[str, str, list[dict]]]) -> str:
+        counts = " · ".join(f"{label} {len(rows)}" for _dimension, label, rows in groups)
+        return f"结构化：{counts}"
+
+    def _rebuild_structured_groups(self, groups: list[tuple[str, str, list[dict]]]) -> None:
+        layout = getattr(self, "structured_groups_layout", None)
+        if layout is None:
+            return
+        expanded_groups = getattr(self, "_structured_show_all", None)
+        if not isinstance(expanded_groups, set):
+            expanded_groups = set()
+            self._structured_show_all = expanded_groups
+        self._clear_structured_groups()
+        for dimension, label, rows in groups:
+            show_all = dimension in expanded_groups
+            group = QWidget()
+            group.setObjectName(f"structuredGroup_{dimension}")
+            box = QVBoxLayout(group)
+            box.setContentsMargins(0, 0, 0, 0)
+            box.setSpacing(1)
+            header = QLabel(f"{label}  {len(rows)}")
+            header.setObjectName("structuredGroupHeader")
+            header.setStyleSheet("color:#6b7280; font-weight:600; font-size:11px;")
+            box.addWidget(header)
+            visible_rows = rows if show_all else rows[:STRUCTURED_ROWS_PER_GROUP]
+            for facet in visible_rows:
+                box.addWidget(self._structured_row_widget(facet))
+            if len(rows) > STRUCTURED_ROWS_PER_GROUP:
+                more = QPushButton("收起" if show_all else f"查看全部 ({len(rows)})")
+                more.setObjectName("structuredViewAll")
+                more.setFlat(True)
+                more.setCursor(Qt.CursorShape.PointingHandCursor)
+                more.setStyleSheet(
+                    "QPushButton { color:#2563eb; border:none; background:transparent;"
+                    " padding:0; text-align:left; font-size:11px; }"
+                )
+                more.setToolTip(
+                    "收起这一组。" if show_all else f"这一组共 {len(rows)} 条，展开全部（仍可滚动）。"
+                )
+                more.clicked.connect(
+                    lambda _checked=False, name=dimension: self._toggle_structured_group(name)
+                )
+                box.addWidget(more)
+            layout.addWidget(group)
+        layout.addStretch(1)
+
+    def _structured_row_widget(self, facet: dict) -> QWidget:
+        """One compact facet row: 出处 chip · value · score."""
+        row = QWidget()
+        row.setObjectName("structuredRow")
+        box = QHBoxLayout(row)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(6)
+        chunk_id = int(facet.get("chunk_id") or 0)
+        heading_path = str(facet.get("heading_path") or "")
+        ordinal = facet.get("ordinal")
+        body_prefix = self._facet_body_prefix(facet)
+        stale = self._facet_chunk_stale(facet)
+        chip = self._make_source_chip(
+            chunk_id=chunk_id,
+            heading_path=heading_path,
+            ordinal=ordinal,
+            body_prefix=body_prefix,
+            stale=stale,
+            tooltip=self._chunk_tooltip(heading_path, ordinal, chunk_id),
+        )
+        box.addWidget(chip, 0)
+        value = str(facet.get("value") or "")
+        value_label = QLabel(self._short_value(value))
+        value_label.setObjectName("structuredValue")
+        value_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        value_label.setToolTip(value)
+        box.addWidget(value_label, 1)
+        score_label = QLabel(self._facet_score_text(facet))
+        score_label.setObjectName("structuredScore")
+        score_label.setStyleSheet("color:#6b7280; font-size:11px;")
+        score_label.setToolTip(
+            "抽取时记录的分数。来源未知时只显示数字，不写成「置信度」或「相似度」——"
+            "两者含义不同，猜一个标签就是伪造证据。"
+        )
+        box.addWidget(score_label, 0)
+        return row
+
+    @staticmethod
+    def _short_value(value: str, limit: int = 64) -> str:
+        text = " ".join(str(value or "").split())
+        return text if len(text) <= limit else text[: limit - 1] + "…"
+
+    @staticmethod
+    def _facet_score_text(facet: dict) -> str:
+        """Honest score wording: only label the number when the stored source says what it is.
+
+        ``置信度`` is a model/agent judgement; ``相似度`` is an embedding comparison. They are not
+        interchangeable, so a row whose reply has no ``source`` (the ``document_facets`` reply in
+        this tree does not project one) keeps the bare number instead of inventing either label.
+        """
+        try:
+            score = float(facet.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        source = str(facet.get("source") or "").strip().lower()
+        if source in STRUCTURED_CONFIDENCE_SOURCES:
+            return f"置信度 {score:.2f}"
+        if source in STRUCTURED_SIMILARITY_SOURCES:
+            return f"相似度 {score:.2f}"
+        return f"{score:.2f}"
+
+    @staticmethod
+    def _facet_body_prefix(facet: dict) -> str:
+        """A body prefix if the reply carried one; the current reply does not (no new op added)."""
+        for key in ("body_prefix", "body", "excerpt", "snippet"):
+            text = str(facet.get(key) or "").strip()
+            if text:
+                return text
+        return ""
+
+    @staticmethod
+    def _facet_chunk_stale(facet: dict) -> bool:
+        """A facet whose chunk reference no longer exists has no honest place to jump to.
+
+        The current reply joins ``chunks``, so a missing row cannot normally appear; the defensive
+        case is a stored/older reply with ``chunk_id`` 0/None and no heading or ordinal. Such a row
+        is labelled 「出处已失效」 rather than offering a link that can only fail.
+        """
+        try:
+            chunk_id = int(facet.get("chunk_id") or 0)
+        except (TypeError, ValueError):
+            chunk_id = 0
+        if chunk_id <= 0:
+            return True
+        if str(facet.get("heading_path") or "").strip():
+            return False
+        if facet.get("ordinal") is not None:
+            return False
+        return not PanelsMixin._facet_body_prefix(facet)
+
+    @staticmethod
+    def _chunk_tooltip(heading_path: str, ordinal: object, chunk_id: int) -> str:
+        heading = str(heading_path or "").strip()
+        if heading:
+            return f"跳到这一节：{heading}"
+        if ordinal is not None:
+            return f"跳到第 {int(ordinal) + 1} 个小节（无标题）"
+        if chunk_id:
+            return f"跳到文本块 #{int(chunk_id)}（无标题）"
+        return "文档级条目：跳到正文开头"
+
+    @staticmethod
+    def _structured_chip_text(heading_path: str, ordinal: object, chunk_id: int) -> str:
+        """``§章节名``, or ``#ordinal`` when the chunk has no heading, or ``§全文`` at document level."""
+        heading = str(heading_path or "").strip()
+        if heading:
+            name = [part.strip() for part in heading.replace("›", ">").split(">") if part.strip()]
+            name = name[-1] if name else heading
+            return "§" + (name if len(name) <= 18 else name[:17] + "…")
+        if ordinal is not None:
+            try:
+                return f"#{int(ordinal)}"
+            except (TypeError, ValueError):
+                pass
+        if chunk_id:
+            return f"#{int(chunk_id)}"
+        return STRUCTURED_DOCUMENT
+
+    def _make_source_chip(
+        self,
+        *,
+        chunk_id: int = 0,
+        heading_path: str = "",
+        ordinal: object = None,
+        body_prefix: str = "",
+        stale: bool = False,
+        tooltip: str = "",
+        document_id: int | None = None,
+    ) -> QPushButton:
+        """The clickable 出处 chip.
+
+        Reused by the structured area and the staged-review dialog. The chip itself knows nothing
+        about scrolling: its click handler calls :meth:`_jump_to_chunk` (same document) or the
+        window's ``open_document_at_chunk`` (the review dialog, which may point at another
+        document). Attributes are kept on the widget so a headless test can assert what it points
+        at without parsing text.
+        """
+        chip = QPushButton()
+        chip.setObjectName("sourceChip")
+        chip.setFlat(True)
+        chip.setCursor(Qt.CursorShape.PointingHandCursor)
+        chip.setFixedHeight(19)
+        chip.setStyleSheet(
+            "QPushButton { color:#4b5563; background:#f3f4f6; border:1px solid #e5e7eb;"
+            " border-radius:9px; padding:0 7px; font-size:11px; }"
+            "QPushButton:hover { background:#e5e7eb; }"
+            "QPushButton:disabled { color:#9ca3af; background:transparent; border:none;"
+            " padding:0 2px; }"
+        )
+        chip._document_id = document_id       # type: ignore[attr-defined]
+        chip._chunk_id = int(chunk_id or 0)   # type: ignore[attr-defined]
+        chip._heading_path = str(heading_path or "")  # type: ignore[attr-defined]
+        chip._ordinal = ordinal               # type: ignore[attr-defined]
+        chip._body_prefix = str(body_prefix or "")    # type: ignore[attr-defined]
+        if stale:
+            chip.setText(STRUCTURED_STALE)
+            chip.setEnabled(False)
+            chip.setToolTip("这一节的文本块已经不存在（文档可能被重新导入），无法跳转。")
+            return chip
+        chip.setText(self._structured_chip_text(heading_path, ordinal, int(chunk_id or 0)))
+        chip.setToolTip(tooltip or self._chunk_tooltip(heading_path, ordinal, int(chunk_id or 0)))
+        if document_id is not None:
+            opener = getattr(self, "open_document_at_chunk", None)
+            if callable(opener):
+                chip.clicked.connect(
+                    lambda _checked=False, doc=int(document_id): opener(
+                        doc,
+                        chunk_id=int(chunk_id or 0),
+                        heading_path=str(heading_path or ""),
+                        ordinal=ordinal,
+                    )
+                )
+            else:
+                chip.setEnabled(False)
+            return chip
+        chip.clicked.connect(
+            lambda _checked=False: self._jump_to_chunk(
+                chunk_id=int(chunk_id or 0),
+                heading_path=str(heading_path or ""),
+                ordinal=ordinal,
+                body_prefix=str(body_prefix or ""),
+                chip=chip,
+            )
+        )
+        return chip
+
+    def _toggle_structured(self) -> None:
+        """展开 / 收起 the whole area; the choice is remembered for the session (not persisted)."""
+        self._structured_expanded = not bool(getattr(self, "_structured_expanded", False))
+        toggle = getattr(self, "structured_toggle", None)
+        if toggle is not None:
+            toggle.setText("收起" if self._structured_expanded else "展开")
+            toggle.setToolTip(
+                "收起结构化信息。" if self._structured_expanded else "展开文档的结构化信息。"
+            )
+        scroll = getattr(self, "structured_scroll", None)
+        if scroll is not None:
+            scroll.setVisible(
+                bool(self._structured_expanded) and bool(getattr(self, "_structured_facets", []))
+            )
+
+    def _toggle_structured_group(self, dimension: str) -> None:
+        expanded_groups = getattr(self, "_structured_show_all", None)
+        if not isinstance(expanded_groups, set):
+            expanded_groups = set()
+            self._structured_show_all = expanded_groups
+        if dimension in expanded_groups:
+            expanded_groups.discard(dimension)
+        else:
+            expanded_groups.add(dimension)
+        facets = getattr(self, "_structured_facets", [])
+        self._rebuild_structured_groups(self._structured_groups(facets))
+
+    def _jump_to_chunk(
+        self,
+        *,
+        chunk_id: int = 0,
+        heading_path: str = "",
+        ordinal: object = None,
+        body_prefix: str = "",
+        chip: QPushButton | None = None,
+    ) -> bool:
+        """Scroll the reading pane to a chunk, reusing :meth:`PreviewMixin._centre_on`.
+
+        Deliberately *not* ``self.preview.centerCursor()``: that method belongs to
+        ``QPlainTextEdit`` and a ``QTextBrowser`` silently ignores it - the mistake this project
+        already made once. ``_centre_on`` computes the scroll position itself.
+        """
+        cursor = self._chunk_cursor(heading_path, ordinal, body_prefix)
+        if cursor is None or cursor.isNull():
+            if chip is not None:
+                self._mark_chip_stale(chip)
+            self.statusBar().showMessage("找不到这一节的原文位置（文档可能已重新导入）。", 6000)
+            return False
+        try:
+            self._centre_on(cursor)
+        except Exception as exc:  # noqa: BLE001 - positioning is cosmetic, never fatal
+            self.statusBar().showMessage(f"定位失败：{exc}", 5000)
+            return False
+        self.statusBar().showMessage(
+            f"已定位到 {self._structured_chip_text(heading_path, ordinal, chunk_id)}", 4000
+        )
+        return True
+
+    def _chunk_body_prefix(self, ordinal: object) -> str:
+        """The chunk's body, recomputed from the preview source for a given ordinal.
+
+        ``document_facets`` carries ``ordinal`` but not the body; the preview already has the full
+        Markdown source, so the same chunker the importer ran can be replayed client-side. This is
+        the fallback that makes ``#ordinal`` chips work for a chunk with no heading - it never
+        issues a query and never adds an operation. Cached per source string, because the caller is
+        a click, not a render loop.
+        """
+        if ordinal is None:
+            return ""
+        try:
+            index = int(ordinal)
+        except (TypeError, ValueError):
+            return ""
+        source = str(getattr(self, "_preview_source", "") or "")
+        if not source or index < 0:
+            return ""
+        cache = getattr(self, "_preview_chunk_bodies", None)
+        if not isinstance(cache, list) or getattr(self, "_preview_chunk_source", None) is not source:
+            try:
+                from knowledge_base.chunker import parse_document
+
+                parsed = parse_document(source)
+                bodies = [chunk.body for chunk in parsed.chunks]
+            except Exception:  # noqa: BLE001 - a jump must never break the reader
+                bodies = []
+            self._preview_chunk_bodies = bodies
+            self._preview_chunk_source = source
+            cache = bodies
+        if 0 <= index < len(cache):
+            return str(cache[index] or "")
+        return ""
+
+    def _chunk_cursor(self, heading_path: str, ordinal: object, body_prefix: str = "") -> QTextCursor:
+        """Find the chunk's position in whatever the preview is currently showing.
+
+        The reply has no line numbers, so the anchor is the heading text (the last path segment
+        first - headings render verbatim), then the chunk's body prefix when the reply carries one,
+        then the fallbacks. A chunk before the document's first heading has an empty path and sits
+        at the top of the document, which is exact rather than a guess.
+        """
+        document = self.preview.document()
+        heading = str(heading_path or "").strip()
+        body = str(body_prefix or "").strip()
+        if not body:
+            # The reply has no body text, but the preview already holds the document source: parse
+            # it with the same chunker the import used and take this ordinal's first line. That is
+            # the "chunk's body prefix from the detail reply" the plan asks for, without a new op.
+            body = self._chunk_body_prefix(ordinal)
+        candidates: list[str] = []
+        if heading:
+            parts = [part.strip() for part in heading.replace("›", ">").split(">") if part.strip()]
+            candidates.extend(reversed(parts))
+            candidates.append(heading)
+        if body:
+            for line in body.splitlines():
+                candidate = line.strip().lstrip("#").strip()
+                if len(candidate) >= 4:
+                    candidates.append(candidate[:40])
+                    break
+        for candidate in candidates:
+            if not candidate:
+                continue
+            cursor = document.find(candidate, QTextCursor(document))
+            if not cursor.isNull():
+                return cursor
+        if not heading:
+            # Every chunk before the first heading shares the empty path; ordinal 0 is the top.
+            if ordinal is None or str(ordinal).strip() in ("", "0"):
+                return QTextCursor(document)
+        return QTextCursor()
+
+    def _mark_chip_stale(self, chip: QPushButton) -> None:
+        chip.setText(STRUCTURED_STALE)
+        chip.setEnabled(False)
+        chip.setToolTip("这一节的文本块已经不存在（文档可能被重新导入），无法跳转。")
 
     def _create_collection(self) -> None:
         parent_item = self.tree.currentItem()

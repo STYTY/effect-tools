@@ -81,7 +81,14 @@ class BrowseMixin:
         def add_children(parent_item: QTreeWidgetItem, parent_id: int | None) -> None:
             for row in sorted(by_parent.get(parent_id, []), key=lambda item: (item["sort_order"], item["name"])):
                 seeds = self._seed_counts.get(int(row["id"]), 0)
-                label = f'{row["name"]}  ({row["doc_count"]})' + (f" · 种子{seeds}" if seeds else "")
+                has_description = bool(self._description_counts.get(int(row["id"]), 0))
+                label = f'{row["name"]}  ({row["doc_count"]})'
+                if seeds:
+                    label += f" · 种子{seeds}"
+                if has_description:
+                    # A description is not a seed but it is prototype text; the tree says it exists
+                    # so "why did this category get suggestions with no seeds?" has an answer.
+                    label += " · 说明"
                 if row["kind"] == "source":
                     label = f"📂 {label}"
                 node = QTreeWidgetItem([label])

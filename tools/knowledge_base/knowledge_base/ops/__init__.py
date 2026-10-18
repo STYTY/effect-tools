@@ -13,6 +13,7 @@ that instance state, never local variables.
 
 from knowledge_base.ops.agent import AgentOps
 from knowledge_base.ops.analysis import AnalysisOps
+from knowledge_base.ops.api import ApiOps
 from knowledge_base.ops.browse import BrowseOps
 from knowledge_base.ops.export import ExportOps
 from knowledge_base.ops.library import LibraryOps
@@ -20,6 +21,7 @@ from knowledge_base.ops.maintenance import MaintenanceOps
 from knowledge_base.ops.model import ModelOps
 from knowledge_base.ops.registry import HEAVY_OPS, LIGHT_OPS, OPS, Operation, Progress, op
 from knowledge_base.ops.review import ReviewOps
+from knowledge_base.ops.staging import StagingOps
 from knowledge_base.ops.watch import WatchOps
 
 __all__ = [
@@ -28,6 +30,7 @@ __all__ = [
     "LIGHT_OPS",
     "AgentOps",
     "AnalysisOps",
+    "ApiOps",
     "BrowseOps",
     "ExportOps",
     "LibraryOps",
@@ -36,6 +39,7 @@ __all__ = [
     "Operation",
     "Progress",
     "ReviewOps",
+    "StagingOps",
     "WatchOps",
     "op",
 ]

@@ -7,13 +7,14 @@ there must never lose the local result.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
 
 from knowledge_base.diagnostics import debug_log
 from knowledge_base.ops.registry import Progress, op
-from knowledge_base.store import DocumentRow
+from knowledge_base.store import DocumentRow, SEED_DESCRIPTION, SEED_SAMPLE
 
 
 class AnalysisOps:
@@ -41,7 +42,13 @@ class AnalysisOps:
         return {
             "collection_id": collection_id,
             "seeds": [
-                {"id": row["id"], "text": row["text"], "created_at": row["created_at"]}
+                {
+                    "id": row["id"],
+                    "text": row["text"],
+                    "kind": row["kind"],
+                    "kind_label": "分类说明" if row["kind"] == SEED_DESCRIPTION else "种子",
+                    "created_at": row["created_at"],
+                }
                 for row in self.db.seeds_for_collection(collection_id)
             ],
         }
@@ -53,18 +60,56 @@ class AnalysisOps:
 
     @op("seed_counts")
     def _op_seed_counts(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
-        """How many seed examples each collection has (the A layer's only input)."""
-        return {"seeds": {str(key): value for key, value in self.db.seed_counts().items()}}
+        """How many seed examples AND category descriptions each collection has.
+
+        ``descriptions`` is separate rather than folded into ``seeds``: the tree labels them
+        differently (``种子2`` vs ``说明``), and a description is one per category, not a sample.
+        """
+        return {
+            "seeds": {str(key): value for key, value in self.db.seed_counts().items()},
+            "descriptions": {
+                str(key): value for key, value in self.db.description_counts().items()
+            },
+        }
 
     @op("add_seed")
     def _op_add_seed(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
         """Register one seed snippet for a collection (the few-shot examples of the A layer)."""
-        self.db.add_seed(int(args["collection_id"]), str(args.get("text") or ""))
-        return {"seeds": self.db.seed_counts()}
+        kind = SEED_DESCRIPTION if args.get("kind") == SEED_DESCRIPTION else SEED_SAMPLE
+        self.db.add_seed(int(args["collection_id"]), str(args.get("text") or ""), kind=kind)
+        return self._op_seed_counts({}, progress, cancel)
+
+    @op("set_collection_description")
+    def _op_set_collection_description(
+        self, args: dict, progress: Progress, cancel: threading.Event
+    ) -> dict:
+        """Set (or clear, with an empty string) a category's one-line description.
+
+        A description is prototype text like a seed - it goes through the same embedding and
+        comparison - but it answers a different question: a *fresh* library has no sample seeds at
+        all, and without a description the classifier has nothing to compare against. This is what
+        makes the no-agent fallback usable on day one.
+        """
+        collection_id = int(args["collection_id"])
+        self.db.set_description(collection_id, str(args.get("text") or ""))
+        return {
+            "collection_id": collection_id,
+            "description": self.db.description_for_collection(collection_id),
+            **self._op_seed_counts({}, progress, cancel),
+        }
 
     @op("document_facets")
     def _op_document_facets(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
-        rows = self.db.facets_for_document(int(args["document_id"]))
+        """The document's facets, plus where they sit and what the filing stage decided.
+
+        The section topics are attached to the section's own chunk, so ``ordinal`` and
+        ``heading_path`` travel with every row: the document view can then print "某小节：一句话主题"
+        instead of a flat list that hides which section is about what. ``filing`` tells the view
+        which of the two honest outcomes to show - a suggestion with its confidence, or the explicit
+        「置信度不足，未给出建议」 - instead of leaving a bare blank.
+        """
+        document_id = int(args["document_id"])
+        rows = self.db.facets_with_chunks_for_document(document_id)
         return {
             "facets": [
                 {
@@ -72,9 +117,42 @@ class AnalysisOps:
                     "value": row["value"],
                     "score": float(row["score"]),
                     "chunk_id": row["chunk_id"],
+                    "ordinal": int(row["ordinal"]),
+                    "heading_path": row["heading_path"] or "",
                 }
                 for row in rows
-            ]
+            ],
+            "filing": self._filing_status(document_id),
+        }
+
+    def _filing_status(self, document_id: int) -> dict:
+        """What the last analysis concluded for this document, as a UI-ready verdict."""
+        rows = self.db.suggestions_for_document(document_id)
+        if rows:
+            best = rows[0]
+            return {
+                "state": "suggested",
+                "collection_name": best["collection_name"],
+                "collection_id": int(best["collection_id"]),
+                "score": round(float(best["score"]), 4),
+                "method": best["method"],
+            }
+        try:
+            last = json.loads(self.db.get_meta("filing_last") or "{}")
+        except ValueError:
+            last = {}
+        if not isinstance(last, dict):
+            last = {}
+        if last.get("abstained"):
+            return {
+                "state": "abstained",
+                "min_margin": last.get("min_margin"),
+                "method": last.get("method") or "no-confidence",
+            }
+        return {
+            "state": "unknown",
+            "method": last.get("method") or "",
+            "min_margin": last.get("min_margin"),
         }
 
     @op("list_suggestions")
@@ -173,12 +251,25 @@ class AnalysisOps:
         command = self._agent_command()
         if command and args.get("use_agent", True) and not cancel.is_set():
             try:
-                agent_note = f"智能体补充 {self._agent_enrich(documents, command, progress, cancel)} 篇"
+                documents_seen, staged = self._agent_enrich(documents, command, progress, cancel)
+                agent_note = (
+                    f"智能体补充 {documents_seen} 篇：{staged} 项已进入「待审核变更」，待你逐条确认"
+                )
             except Exception as exc:  # noqa: BLE001 - local facets stand on their own
                 agent_note = f"智能体不可用：{exc}"
                 debug_log(f"analyze: agent -> {exc}")
 
-        filing = self._suggest_filings(documents, progress, cancel)
+        filing = (
+            self._suggest_filings(documents, progress, cancel)
+            if args.get("suggest", True)
+            else {
+                "count": 0,
+                "method": "skipped",
+                "seeded": 0,
+                "samples": len(self.db.seed_counts()),
+                "described": len(self.db.description_counts()),
+            }
+        )
         return {
             "cancelled": cancel.is_set(),
             "scanned_documents": len(documents),
@@ -190,6 +281,8 @@ class AnalysisOps:
             "suggestions": filing["count"],
             "method": filing["method"],
             "seeded_collections": filing["seeded"],
+            "seed_samples": filing.get("samples", 0),
+            "seed_descriptions": filing.get("described", 0),
             "filing_scored": filing.get("scored", 0),
             "filing_decided": filing.get("decided", 0),
             "filing_abstained": filing.get("abstained", 0),
@@ -199,15 +292,26 @@ class AnalysisOps:
             "seconds": round(time.monotonic() - started, 2),
         }
 
-    def _agent_enrich(self, documents, command: str, progress: Progress, cancel: threading.Event) -> int:
+    def _agent_enrich(self, documents, command: str, progress: Progress, cancel: threading.Event) -> tuple[int, int]:
+        """Ask the agent about the documents and **stage** its answer: ``(documents, staged items)``.
+
+        Staged, not written: the live-pipeline path obeys the same rule as the file inbox - every
+        agent-produced item waits in 「待审核变更」 for the user. The return value is what the
+        completion report quotes; nothing here changes a facet.
+        """
         from knowledge_base import agent
 
-        labels = [row.name for row in self.db.list_collections()]
+        # User categories only: import-mirror "source" collections are bookkeeping, not a taxonomy.
+        labels = self._candidate_labels()
+        batch_id = self.db.staged_batch(
+            f"analyze-{time.strftime('%Y%m%d-%H%M%S')}-{time.monotonic_ns()}", source="agent"
+        )
         written = 0
+        staged = 0
         batch: list[dict] = []
 
         def flush() -> None:
-            nonlocal batch, written
+            nonlocal batch, written, staged
             if not batch:
                 return
             result = agent.run(command, batch, labels=labels)
@@ -217,9 +321,9 @@ class AnalysisOps:
                 payload = result.documents.get(int(entry["id"]))
                 if not payload:
                     continue
-                # The merge itself lives in the agent domain, next to the file-inbox path that
-                # has to stay byte-for-byte identical to this one.
-                if self._merge_agent_facets(int(entry["id"]), payload, labels):
+                counts = self._stage_agent_result(int(entry["id"]), payload, labels, batch_id)
+                staged += int(counts.get("staged") or 0)
+                if counts.get("documents"):
                     written += 1
             batch = []
 
@@ -230,12 +334,21 @@ class AnalysisOps:
                 text = Path(document.abs_path).read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            batch.append({"id": document.id, "text": text})
+            batch.append(
+                {
+                    "id": document.id,
+                    "text": text,
+                    # Section ids travel with the request so a section topic can be stored against
+                    # the chunk it describes; an agent answer without sections is still accepted.
+                    "sections": self._document_sections(document),
+                }
+            )
             if len(batch) >= agent.DEFAULT_BATCH:
                 progress(0, 1, f"智能体分析中（已完成 {written} 篇）")
                 flush()
         flush()
-        return written
+        self._last_agent_staged = staged
+        return written, staged
 
     def _suggest_filings(self, documents, progress: Progress, cancel: threading.Event) -> dict:
         """Score documents against collections that have seeds (nearest prototype + head).
@@ -249,14 +362,37 @@ class AnalysisOps:
         """
         from knowledge_base import analyze
 
+        described = len(self.db.description_counts())
+        samples = len(self.db.seed_counts())
+
+        def remember(payload: dict) -> dict:
+            """Persist what this pass concluded, so the document view can explain a blank honestly.
+
+            ``filing_last`` is a run-level summary, not per-document state: a document that has no
+            suggestion row after a pass that abstained *somewhere* is exactly the 「置信度不足」 case
+            the view must name. Without it, "no suggestion" and "the classifier refused" look
+            identical to the user (and to a later click on a different document).
+            """
+            record = {
+                "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "method": payload.get("method") or "",
+                "abstained": int(payload.get("abstained") or 0),
+                "scored": int(payload.get("scored") or 0),
+                "min_margin": payload.get("min_margin"),
+            }
+            self.db.set_meta("filing_last", json.dumps(record, ensure_ascii=False))
+            payload["described"] = described
+            payload["samples"] = samples
+            return payload
+
         seeds = self.db.all_seeds()
         if not seeds:
-            return {"count": 0, "method": "no-seeds", "seeded": 0}
+            return remember({"count": 0, "method": "no-seeds", "seeded": 0})
         if not (self.embedder.loaded or self.embedder.is_cached()):
-            return {"count": 0, "method": "no-model", "seeded": len(seeds)}
+            return remember({"count": 0, "method": "no-model", "seeded": len(seeds)})
         with self._embed_lock:
             if not self.embedder.ensure_model():
-                return {"count": 0, "method": "no-model", "seeded": len(seeds)}
+                return remember({"count": 0, "method": "no-model", "seeded": len(seeds)})
 
         names = {row.id: row.name for row in self.db.list_collections()}
         by_name = {name: identity for identity, name in names.items()}
@@ -270,7 +406,9 @@ class AnalysisOps:
                     list(map(float, vector)) for vector in self.embedder.embed_documents(texts)
                 ]
         if len(collection_vectors) < 2:
-            return {"count": 0, "method": "needs-2-collections", "seeded": len(collection_vectors)}
+            return remember(
+                {"count": 0, "method": "needs-2-collections", "seeded": len(collection_vectors)}
+            )
 
         head = analyze.SoftmaxHead.from_json(self.db.load_head("filing") or "")
 
@@ -342,7 +480,7 @@ class AnalysisOps:
             method = "no-confidence"
         else:
             method = "prototype+head" if head.weights else "prototype"
-        return {
+        return remember({
             "count": self.db.record_suggestions(rows, method=method),
             "method": method,
             "seeded": len(collection_vectors),
@@ -351,4 +489,4 @@ class AnalysisOps:
             "abstained": abstained,
             "abstain_rate": round(abstained / scored, 4) if scored else 0.0,
             "min_margin": analyze.MIN_FILING_MARGIN,
-        }
+        })

@@ -51,6 +51,10 @@ EXPECTED_HEAVY = {
     "analyze",
     "apply_suggestions",
     "accept_proposals",
+    # Accepting a staged agent item can apply a content proposal (which rewrites a chunk body and
+    # rebuilds the full-text index), so the whole operation runs on the heavy thread. Listing and
+    # rejecting staged items stay light.
+    "accept_staged_changes",
     "rebuild_fts",
     "purge",
     "vacuum",
@@ -59,6 +63,10 @@ EXPECTED_HEAVY = {
     "watch_scan",
     "watch_ingest",
     "kb_export",
+    # Turning the local HTTP API on/off at runtime starts or stops a listening socket and writes
+    # its discovery file, so it runs on the heavy thread like the other lifecycle work.  Its
+    # ``api_status``/``api_token_*`` siblings are indexed reads/writes and stay light.
+    "api_set_enabled",
 }
 
 
