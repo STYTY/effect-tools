@@ -414,6 +414,17 @@ class CollectionTree(QTreeWidget):
     Dropping *documents* assigns them to the target category; dropping a *category* onto
     another reparents it. Both are sent to the backend and the tree is rebuilt from its
     answer, so a rejected move (for example one that would create a cycle) self-corrects.
+
+    The tree is now one navigable table of contents, so it carries document leaves next to the
+    category nodes. Two consequences are handled here:
+
+    * a document leaf dragged within the tree is a filing action, exactly like dragging the same
+      document out of the middle list. Before this, any internal drag was read as "move a
+      category", so dropping a leaf would have called ``move_collection`` with a document id;
+    * a category dropped on something that is not a category (a document leaf, a tag, 最近查看)
+      is refused instead of being silently reparented to the root, which is what the old
+      ``target_id is None`` fallback did. Dropping on empty space and on 全部文档 still means
+      "move to the top level", because those are deliberate gestures.
     """
 
     document_dropped = Signal(int, list)   # collection id, document ids
@@ -422,7 +433,8 @@ class CollectionTree(QTreeWidget):
     def dropEvent(self, event) -> None:  # noqa: N802 - Qt naming
         source = event.source()
         target = self.itemAt(event.position().toPoint())
-        target_id = target.data(0, ROLE_ID) if target is not None and target.data(0, ROLE_KIND) == "collection" else None
+        target_kind = str(target.data(0, ROLE_KIND) or "") if target is not None else ""
+        target_id = target.data(0, ROLE_ID) if target_kind == "collection" else None
 
         if source is not None and source is not self:
             document_ids = [
@@ -436,7 +448,15 @@ class CollectionTree(QTreeWidget):
             return
 
         dragged = self.currentItem()
-        if dragged is not None and dragged.data(0, ROLE_KIND) == "collection":
+        kind = str(dragged.data(0, ROLE_KIND) or "") if dragged is not None else ""
+        if kind == "document":
+            # A leaf dragged onto a category is the same filing action as a row dragged out of the
+            # middle list: assign it, do not try to move it as a category.
+            if target_id is not None:
+                self.document_dropped.emit(int(target_id), [int(dragged.data(0, ROLE_ID))])
+            event.acceptProposedAction()
+            return
+        if kind == "collection" and target_kind in ("", "collection", "all"):
             self.collection_moved.emit(int(dragged.data(0, ROLE_ID)), target_id)
         event.acceptProposedAction()
 
@@ -702,6 +722,17 @@ class PanelsMixin:
         self.tree = CollectionTree()
         self.tree.setObjectName("tree")
         self.tree.setHeaderHidden(True)
+        # Two columns, both headerless: the label, and the muted 也属于 annotation that makes a
+        # document's second category visible on the row itself instead of only in a tooltip. The
+        # first column keeps its width so a long document title elides instead of pushing the
+        # annotation out of the 320 px column.
+        self.tree.setColumnCount(2)
+        self.tree.header().setStretchLastSection(True)
+        self.tree.setColumnWidth(0, 150)
+        self.tree.setToolTip(
+            "一份可浏览的目录：分类、标签与最近查看都在同一棵树里。\n"
+            "文档是叶子节点，点开即读；把文档拖到分类上即可归类。"
+        )
         self.tree.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.tree.itemSelectionChanged.connect(self._on_scope_changed)
@@ -712,8 +743,9 @@ class PanelsMixin:
         self.tree.document_dropped.connect(self._drop_documents)
         self.tree.collection_moved.connect(self._move_collection)
 
-        section = QLabel("分类结构")
+        section = QLabel("目录")
         section.setObjectName("sectionLabel")
+        section.setToolTip("分类、标签、最近查看合成的一棵树；点节点切换范围，点文档直接阅读。")
 
         self.scope_label = QPushButton("当前范围：全部文档")
         self.scope_label.setObjectName("scopeChipText")
@@ -840,7 +872,10 @@ class PanelsMixin:
         entries: list[tuple[str, QTreeWidgetItem | None, str]] = []
 
         def walk(item: QTreeWidgetItem, depth: int) -> None:
-            if item.data(0, ROLE_KIND) != "tag_root":
+            kind = str(item.data(0, ROLE_KIND) or "")
+            # Document leaves are not scopes: choosing one from the breadcrumb would filter the
+            # middle list to nothing. They stay reachable in the tree itself.
+            if kind not in ("tag_root", "document"):
                 entries.append(("　" * depth + item.text(0).split("  (")[0], item, item.toolTip(0)))
             for index in range(item.childCount()):
                 walk(item.child(index), depth + 1)

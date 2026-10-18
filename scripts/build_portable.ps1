@@ -12,6 +12,7 @@
 #   -Only <names>   rebuild just the tools you touched
 #   -SkipVerify     skip the WMI window launches (they also pop windows on the desktop)
 #   -Clean          wipe the stage and use PyInstaller --clean (slow; use for shipping)
+#   -ExtraTools <dir>  copy <dir>\* into release\effect-tools\tools\ (imported tools; see below)
 # Staleness is decided by hashing each tool's sources, so a plain re-run rebuilds nothing.
 #
 # This is the maintained script; it used to live outside the repository with the checkout path
@@ -36,6 +37,10 @@ function Get-ArgValue {
 $OnlyList   = (Get-ArgValue '-Only' $ArgList) -split ',' | Where-Object { $_ } | ForEach-Object { $_.Trim() }
 $SkipVerify = $ArgList -contains '-SkipVerify'
 $DoClean    = $ArgList -contains '-Clean'
+# -ExtraTools <dir> folds locally imported tools into the payload. <dir> is the directory that
+# holds one folder per imported tool (each with tool.json), normally
+# %LOCALAPPDATA%\effect-tools\tools. Absent: nothing changes.
+$ExtraTools = Get-ArgValue '-ExtraTools' $ArgList
 
 # A release step must go red when a tool fails, and "powershell -File x.ps1" does not reliably
 # translate an unhandled throw into a non-zero exit code (measured: a run that threw "main app dir
@@ -197,6 +202,49 @@ $cache | ConvertTo-Json | Set-Content -Path $cacheFile -Encoding UTF8
 
 $appDir = Join-Path $out 'effect-tools'
 if (-not (Test-Path (Join-Path $appDir 'effect-tools.exe'))) { throw "main app dir missing: $appDir" }
+
+# ---------------------------------------------------------------- imported (extra) tools
+# -ExtraTools <dir> copies <dir>\* into release\effect-tools\tools\ *before* the installer packs
+# the tree. The launcher already reads <install>\tools\<name>\tool.json, which is exactly the
+# layout import_tool writes under <data>\tools, so a re-run of this script with
+#   -ExtraTools "$env:LOCALAPPDATA\effect-tools\tools"
+# makes every locally imported tool part of the portable payload and the NSIS installer
+# (installer\effect-tools.nsi already does `File /r "..\release\effect-tools\*"`). Without the
+# switch the payload is exactly what it was before - no directory is created, nothing is copied.
+#
+# Tools are copied, not pruned: the main prune excludes tools\*, and the per-tool prune below only
+# walks the three built-in tools, so an imported tool keeps every file it shipped with (DLLs,
+# data, __main__.py).
+if ($ExtraTools) {
+    $extraPath = $ExtraTools
+    if (-not [System.IO.Path]::IsPathRooted($extraPath)) {
+        $extraPath = Join-Path (Get-Location).Path $extraPath
+    }
+    if (-not (Test-Path $extraPath -PathType Container)) {
+        throw "-ExtraTools directory not found: $extraPath"
+    }
+    $extraChildren = @(Get-ChildItem $extraPath -Directory | Where-Object { -not $_.Name.StartsWith('.') })
+    $manifested = @($extraChildren | Where-Object { Test-Path (Join-Path $_.FullName 'tool.json') })
+    if ($manifested.Count -eq 0) {
+        throw "-ExtraTools: no tool.json found in any folder under $extraPath; expected <dir>\<name>\tool.json"
+    }
+    $toolsDir = Join-Path $appDir 'tools'
+    New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+    # A tool whose folder name collides with a built-in tool would merge into it (Copy-Item
+    # -Recurse -Force) and silently corrupt the payload. Imported tool folders always carry a
+    # tool.json; the three built-in folders never do, so that is the test.
+    foreach ($dir in $manifested) {
+        $target = Join-Path $toolsDir $dir.Name
+        if ((Test-Path $target) -and -not (Test-Path (Join-Path $target 'tool.json'))) {
+            throw "-ExtraTools: '$($dir.Name)' would overwrite the built-in tool at $target"
+        }
+    }
+    Copy-Item (Join-Path $extraPath '*') $toolsDir -Recurse -Force
+    Write-Output ("=== extra tools: {0} tool(s) copied from {1} ===" -f $manifested.Count, $extraPath)
+    foreach ($dir in $manifested) { Write-Output ("    + tools\{0}" -f $dir.Name) }
+} else {
+    Write-Output "=== extra tools: none (-ExtraTools not given) ==="
+}
 
 # ---------------------------------------------------------------- payload prune
 # PySide6 ships every Qt module, and PyInstaller's QtGui hook collects whole plugin *groups*
@@ -437,6 +485,7 @@ $summary = [ordered]@{
     only = ($OnlyList -join ',')
     clean = $DoClean
     verify = (-not $SkipVerify)
+    extra_tools = $ExtraTools
     python = (@($pythonExe) + $pythonLead) -join ' '
     payload_mb = [math]::Round($payloadBytes / 1MB, 1)
     stages = $script:Stages

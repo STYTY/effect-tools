@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QStatusBar,
@@ -24,7 +26,18 @@ from PySide6.QtWidgets import (
 from effect_tools import __version__ as APP_VERSION
 from effect_tools.catalog import ALL_CATEGORY, CATEGORIES, TOOLS, ToolItem
 from effect_tools.icons import asset_icon
+from effect_tools.import_dialog import ToolImportDialog, confirm_launch
 from effect_tools.notices import show_about
+from effect_tools.toolkit import (
+    ToolkitError,
+    default_data_dir,
+    default_tool_roots,
+    discover_imported_tools,
+    launch_command,
+    merge_tools,
+    remove_tool as remove_imported_tool,
+    sha256_file,
+)
 
 #: 窗口标题与「关于」对话框里显示的程序名。
 APP_NAME = "effect-tools 工具箱"
@@ -64,6 +77,11 @@ class ToolCard(QFrame):
         bottom_row = QHBoxLayout()
         bottom_row.addWidget(status)
         bottom_row.addStretch()
+        if item.imported and item.removable:
+            remove = QPushButton("移除")
+            remove.setObjectName("dangerButton")
+            remove.clicked.connect(self._remove_tool)
+            bottom_row.addWidget(remove)
         bottom_row.addWidget(launch)
 
         layout = QVBoxLayout(self)
@@ -79,6 +97,11 @@ class ToolCard(QFrame):
         if isinstance(window, ToolboxWindow):
             window.launch_tool(self.item)
 
+    def _remove_tool(self) -> None:
+        window = self.window()
+        if isinstance(window, ToolboxWindow):
+            window.remove_tool(self.item)
+
 
 class ToolboxWindow(QMainWindow):
     def __init__(self) -> None:
@@ -86,11 +109,14 @@ class ToolboxWindow(QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(asset_icon(APP_ICON))
         self.setMinimumSize(980, 640)
+        #: 内置工具 + 磁盘上的导入工具；``_reload_tools`` 是唯一重新计算它的地方。
+        self.tools: tuple[ToolItem, ...] = tuple(TOOLS)
+        self.data_dir = default_data_dir()
         self.cards: list[ToolCard] = []
 
         self._build_ui()
         self._apply_theme()
-        self._filter_tools(ALL_CATEGORY)
+        self._reload_tools(announce=False)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -151,10 +177,6 @@ class ToolboxWindow(QMainWindow):
         self.grid.setHorizontalSpacing(14)
         self.grid.setVerticalSpacing(14)
 
-        for tool in TOOLS:
-            card = ToolCard(tool)
-            self.cards.append(card)
-
         layout = QVBoxLayout(content)
         layout.setContentsMargins(24, 22, 24, 18)
         layout.setSpacing(18)
@@ -176,7 +198,11 @@ class ToolboxWindow(QMainWindow):
 
         refresh = QPushButton("刷新")
         refresh.setObjectName("secondaryButton")
-        refresh.clicked.connect(lambda: self.statusBar().showMessage("工具列表已刷新。", 3000))
+        refresh.clicked.connect(lambda: self._reload_tools())
+
+        import_button = QPushButton("导入工具…")
+        import_button.setObjectName("secondaryButton")
+        import_button.clicked.connect(self._import_tool)
 
         about = QPushButton("关于")
         about.setObjectName("secondaryButton")
@@ -190,9 +216,34 @@ class ToolboxWindow(QMainWindow):
         layout = QHBoxLayout(header)
         layout.setContentsMargins(18, 16, 18, 16)
         layout.addLayout(title_group, 1)
+        layout.addWidget(import_button)
         layout.addWidget(about)
         layout.addWidget(refresh)
         return header
+
+    def _current_category(self) -> str:
+        item = self.category_list.currentItem()
+        return item.text() if item is not None else ALL_CATEGORY
+
+    def _reload_tools(self, announce: bool = True) -> None:
+        """重新扫描磁盘上的导入工具并重建卡片。
+
+        内置工具来自 ``catalog.TOOLS``；导入工具每次都从 ``<data>/tools``（以及安装目录的
+        ``tools``）读 ``tool.json``，因此关掉程序再打开、甚至换一台机器安装之后都还在。
+        """
+        self.tools = merge_tools(
+            TOOLS, discover_imported_tools(default_tool_roots(self.data_dir))
+        )
+        for card in self.cards:
+            card.setParent(None)
+            card.deleteLater()
+        self.cards = [ToolCard(tool) for tool in self.tools]
+        self._filter_tools(self._current_category())
+        if announce:
+            imported = sum(1 for tool in self.tools if tool.imported)
+            self.statusBar().showMessage(
+                f"已刷新：{len(self.tools)} 个工具，其中 {imported} 个是导入的。", 4000
+            )
 
     def _filter_tools(self, category: str) -> None:
         while self.grid.count():
@@ -214,13 +265,89 @@ class ToolboxWindow(QMainWindow):
             f"当前显示「{category}」下的 {len(visible_cards)} 个工具。", 2500
         )
 
+    def _import_tool(self) -> None:
+        dialog = ToolImportDialog(
+            self.data_dir / "tools",
+            reserved_names={tool.name for tool in self.tools},
+            parent=self,
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.imported is not None:
+            imported = dialog.imported
+            self._reload_tools(announce=False)
+            self.statusBar().showMessage(
+                f"已导入「{imported.name}」，入口：{imported.entry_path}", 8000
+            )
+
+    def remove_tool(self, item: ToolItem) -> None:
+        """移除一个本地导入的工具（随安装包分发的工具没有这个按钮）。"""
+        if not item.removable:
+            self.statusBar().showMessage(f"「{item.name}」随安装包提供，无法在此移除。", 6000)
+            return
+        answer = QMessageBox.question(
+            self,
+            "移除导入的工具",
+            f"确定要移除导入的工具「{item.name}」吗？\n\n{item.tool_dir}\n\n该目录将被删除。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            remove_imported_tool(item.tool_dir, self.data_dir / "tools")
+        except (ToolkitError, OSError) as exc:
+            QMessageBox.warning(self, "移除失败", str(exc))
+            return
+        self._reload_tools(announce=False)
+        self.statusBar().showMessage(f"已移除「{item.name}」。", 5000)
+
     def launch_tool(self, item: ToolItem) -> None:
+        if item.imported:
+            self._launch_imported(item)
+            return
+
         exe_path = self._tool_executable_path(item)
         if not exe_path.exists():
             self.statusBar().showMessage(f"缺少可执行文件：{exe_path}", 8000)
             return
 
         subprocess.Popen([str(exe_path)], cwd=exe_path.parent)
+        self.statusBar().showMessage(f"已启动 {item.name}。", 4000)
+
+    def _launch_imported(self, item: ToolItem) -> None:
+        """导入工具的启动路径：校验摘要 → 确认路径/摘要 → 按类型构造命令。"""
+        if not item.executable:
+            self.statusBar().showMessage(f"无法启动「{item.name}」：{item.status}", 8000)
+            return
+        entry = Path(item.executable)
+        if not entry.is_file():
+            self.statusBar().showMessage(f"入口文件不存在：{entry}", 8000)
+            return
+        try:
+            actual = sha256_file(entry)
+        except OSError as exc:
+            self.statusBar().showMessage(f"无法读取入口文件：{exc}", 8000)
+            return
+        if item.sha256 and actual.lower() != item.sha256.lower():
+            QMessageBox.warning(
+                self,
+                "校验失败，已阻止启动",
+                "入口文件的 SHA-256 与导入时记录的不一致，文件可能已被替换。\n\n"
+                f"文件：{entry}\n\n记录：{item.sha256}\n实际：{actual}\n\n"
+                "如果这是你有意更新的版本，请移除后重新导入。",
+            )
+            return
+        if not confirm_launch(self, item):
+            return
+        try:
+            command = launch_command(entry, item.kind, item.args)
+        except ToolkitError as exc:
+            QMessageBox.warning(self, "无法启动", str(exc))
+            return
+        try:
+            subprocess.Popen(command, cwd=item.workdir or str(entry.parent))
+        except OSError as exc:
+            QMessageBox.warning(self, "启动失败", f"无法启动「{item.name}」：{exc}")
+            return
         self.statusBar().showMessage(f"已启动 {item.name}。", 4000)
 
     def _show_about(self) -> None:
@@ -337,6 +464,36 @@ class ToolboxWindow(QMainWindow):
                 background: #f8fafc;
                 color: #1f2328;
                 border: 1px solid #cbd5e1;
+            }
+            #dangerButton {
+                background: #fef2f2;
+                color: #b91c1c;
+                border: 1px solid #fecaca;
+            }
+            #dangerButton:hover {
+                background: #fee2e2;
+            }
+            #importHint, #importNote {
+                color: #5d6778;
+            }
+            #importSectionTitle {
+                color: #1f2328;
+                font-weight: 600;
+            }
+            #importError {
+                color: #b91c1c;
+            }
+            #importSource {
+                background: #f8fafc;
+                border: 1px solid #cbd5e1;
+                border-radius: 6px;
+                padding: 6px 8px;
+            }
+            #importCandidates {
+                background: white;
+                border: 1px solid #d8dee7;
+                border-radius: 6px;
+                padding: 4px;
             }
             QStatusBar {
                 background: #ffffff;

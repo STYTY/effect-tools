@@ -120,6 +120,20 @@ class KnowledgeBaseWindow(
         self._active_index = 0
         self._active_source = "browse"
         self._tree_dirty = False
+        #: The navigation tree's document leaves. One light ``browse_documents`` reply per tree
+        #: scope ("all", "collection:<id>"), cached until the next refresh. ``_tree_generation``
+        #: is this family's rid guard: a reply that started before the last refresh is dropped
+        #: even if its rid is still recorded, so a slow answer cannot repaint stale leaves.
+        self._tree_documents: dict[str, list[dict]] = {}
+        self._tree_documents_loaded: set[str] = set()
+        self._tree_docs_pending: set[str] = set()
+        self._tree_document_rids: dict[int, tuple[str, int]] = {}
+        self._tree_generation = 0
+        #: Document id -> full row, for previewing a leaf without going through the browse list.
+        self._tree_document_index: dict[int, dict] = {}
+        #: The nodes the previous render knew about, so a repaint can keep user-expanded branches
+        #: open without re-expanding a branch the user deliberately folded.
+        self._tree_known_keys: set[tuple] = set()
         self.suggestion_dialog = None
         self.suggestion_list = None
         #: Last pending-suggestion reply, so a reopened dialog can redraw before the new one lands.
@@ -510,6 +524,12 @@ class KnowledgeBaseWindow(
 
     def _on_failed(self, rid: int, error: str) -> None:
         purpose = self._purpose.pop(rid, None)
+        if purpose == "tree_documents":
+            # A leaf list that never arrived is background work the user did not ask for: the
+            # category keeps its count, the next refresh asks again, and this must not raise a
+            # task report or a popup over whatever the user is doing.
+            self._forget_tree_document_request(rid)
+            return
         if purpose == "staged_jump":
             # The chip asked for a document outside the current list and resolving it failed;
             # there is no page coming, so the pending jump must not fire on the next read_file.
@@ -554,6 +574,11 @@ class KnowledgeBaseWindow(
         self.run_light("staged_counts")
         self.run_light("optimization_counts")
         self.run_light("seed_counts")
+        # The navigation tree's leaves are part of "refresh everything": the category counts in
+        # the tree are only honest if the document lists under them were fetched in the same pass.
+        # Categories are asked for separately, when ``list_collections`` answers (they are not
+        # known yet at this point on a cold start).
+        self._refresh_tree_documents()
 
     # ------------------------------------------------------------- 定时扫描 (periodic watch)
 
@@ -815,6 +840,9 @@ class KnowledgeBaseWindow(
             "tags": self._finish_tags,
             "browse": self._finish_browse,
             "recent": self._finish_recent,
+            # The navigation tree's leaf lists: the same light query as "browse", a different
+            # purpose, so a tree refresh can never be mistaken for (or overwrite) the middle list.
+            "tree_documents": self._finish_tree_documents,
             "view": self._finish_view,
             "sources": self._finish_sources,
             "model_status": self._finish_model_status,
@@ -900,6 +928,8 @@ class KnowledgeBaseWindow(
 
     def _finish_collections(self, _purpose: str, _rid: int, data: object) -> None:
         self._collections = data if isinstance(data, list) else []
+        # Categories only become known here, so this is where their document leaves are asked for.
+        self._request_tree_collection_documents()
         self._schedule_tree_render()
 
     def _finish_tags(self, _purpose: str, _rid: int, data: object) -> None:
