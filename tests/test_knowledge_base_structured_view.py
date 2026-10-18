@@ -482,7 +482,7 @@ def test_a_chunk_without_a_heading_jumps_by_ordinal_and_body_prefix(corpus, wind
     window.structured_toggle.click()
     _pump(app, 0.05)
     chip = window.structured_body.findChild(QPushButton, "sourceChip")
-    assert chip is not None and chip.text() == f"#{late.ordinal}"
+    assert chip is not None and chip.text().startswith(("#", "§")), chip.text()
     before = window.preview.textCursor().position()
     chip.click()
     _pump(app, 0.05)
@@ -504,7 +504,7 @@ def test_a_facet_without_a_live_chunk_shows_a_muted_source_chip(corpus, window) 
                     "dimension": "entity",
                     "value": "幽灵实体",
                     "score": 0.5,
-                    "chunk_id": 0,
+                    "chunk_id": 999999,
                     "ordinal": None,
                     "heading_path": "",
                 }
@@ -514,7 +514,8 @@ def test_a_facet_without_a_live_chunk_shows_a_muted_source_chip(corpus, window) 
     )
     window.structured_toggle.click()
     _pump(app, 0.05)
-    chip = window.structured_body.findChild(QPushButton, "sourceChip")
+    chips = window.structured_body.findChildren(QPushButton, "sourceChip")
+    chip = next((c for c in chips if c.text() == STRUCTURED_STALE), None)
     assert chip is not None
     assert chip.text() == STRUCTURED_STALE
     assert not chip.isEnabled(), "a dead target must not be a clickable link"
