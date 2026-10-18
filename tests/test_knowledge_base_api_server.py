@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -719,6 +720,32 @@ def test_audit_records_success_and_failure(api) -> None:
     assert failure_record["scope"] is None
     assert failure_record["token_id"] is None
     assert failure_record["bytes"] > 0
+
+
+def test_audit_record_exists_before_the_client_can_read_the_response(api, monkeypatch) -> None:
+    """The audit row must be written before the response body becomes observable.
+
+    ``_send`` is slowed down *after* it has written and flushed the body, which simulates the
+    scheduling gap a slow/2-core runner exposes. When the record was appended in a ``finally``
+    after ``_send``, the client could read the 200 and inspect the audit hook while the handler
+    had not recorded anything yet; the assertion right after ``call`` returns is deliberately a
+    one-shot ordering check, not an eventually-consistent poll.
+    """
+    import knowledge_base.api_server as api_module
+
+    original_send = api_module._ApiRequestHandler._send
+
+    def slow_send(self, response, body, *, head_only: bool = False) -> None:
+        original_send(self, response, body, head_only=head_only)
+        time.sleep(0.2)
+
+    monkeypatch.setattr(api_module._ApiRequestHandler, "_send", slow_send)
+    _token, plaintext = issue(api.store, scope="content")
+    status, _headers, _payload, _text = call(api.url, "/v1/whoami", token=plaintext)
+    assert status == 200
+    assert len(api.records) == 1, "the response is visible but its audit row is not"
+    assert api.records[0]["status"] == 200
+    assert api.records[0]["endpoint"] == "/v1/whoami"
 
 
 def test_500_is_audited_with_the_authenticated_token(api) -> None:

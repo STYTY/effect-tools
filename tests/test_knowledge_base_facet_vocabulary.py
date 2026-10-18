@@ -83,8 +83,8 @@ def _insert_document(db: Database, tmp_path: Path) -> tuple[int, int]:
 # --------------------------------------------------------------------- schema + starter set
 
 
-def test_schema_version_is_nine() -> None:
-    assert SCHEMA_VERSION == 9
+def test_schema_version_is_ten() -> None:
+    assert SCHEMA_VERSION == 10
 
 
 def test_the_starter_vocabulary_only_names_dimensions_a_rule_produces() -> None:
@@ -314,7 +314,7 @@ def test_a_v8_database_upgrades_and_keeps_facets_staged_rows_and_rejections(tmp_
 
     upgraded = Database(path)
     try:
-        assert upgraded.get_meta("schema_version") == "9"
+        assert upgraded.get_meta("schema_version") == str(SCHEMA_VERSION)
         # Existing data is untouched: the facet, the staged row and the remembered refusal.
         assert upgraded.facet_exists(chunk_id, "tag", "要留下的标签")
         staged = upgraded.staged_items()[0]

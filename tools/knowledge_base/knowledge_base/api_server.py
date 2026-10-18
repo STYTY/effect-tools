@@ -89,6 +89,14 @@ from pathlib import Path
 from typing import Callable, Mapping, Protocol
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from knowledge_base.implementation import build_implementation
+from knowledge_base.ops.optimization import (
+    MAX_AREA_CHARS as MAX_SUGGESTION_AREA_CHARS,
+    MAX_TEXT_CHARS as MAX_SUGGESTION_TEXT_CHARS,
+    MAX_TITLE_CHARS as MAX_SUGGESTION_TITLE_CHARS,
+    SEVERITIES as SUGGESTION_SEVERITIES,
+)
+from knowledge_base.store import SCHEMA_VERSION
 from knowledge_base.tokens import (
     SCOPES,
     VALIDITIES,
@@ -408,27 +416,54 @@ class _Route:
     methods: tuple[str, ...]
     scope: str
     handler: str
+    #: ``False`` marks the phase-2 annotation seam: the route exists (and is documented) so the
+    #: 501, the scope check and the contract can be tested before the write path lands. Every other
+    #: route is live. The contract's ``availability`` is derived from this field, never re-guessed.
+    implemented: bool = True
 
 
-_STATIC_ROUTES: dict[str, _Route] = {
+#: Every static route, keyed by path. The value is a **tuple** because one path may carry more than
+#: one method with a different scope: ``/v1/suggestions`` is a ``read`` GET and an ``annotate``
+#: POST. Each ``_Route`` still names exactly one method, so ``route.methods[0]`` is unambiguous and
+#: a contract entry can carry one (method, scope, availability) triple.
+_STATIC_ROUTES: dict[str, tuple[_Route, ...]] = {
     # No operation behind it: the description is static, only the URL/instance/writes flag are live.
     # Listed first because it is the entry point an agent without a prompt should call.
-    "/v1/contract": _Route("/v1/contract", ("GET",), "read", "_read_contract"),
+    "/v1/contract": (_Route("/v1/contract", ("GET",), "read", "_read_contract"),),
+    # The agent's feedback loop: what this checkout can/cannot do, with recorded measurements.
+    # No database write and no model; the live counts come from the ``stats`` operation.
+    "/v1/implementation": (
+        _Route("/v1/implementation", ("GET",), "read", "_read_implementation"),
+    ),
     # op: stats (ops/library.py) -> sources/documents/chunks/embeddings + db_path/db_bytes/
     #     model_id/vectors.  Version comes from this module, not from an operation.
-    "/v1/whoami": _Route("/v1/whoami", ("GET",), "read", "_read_whoami"),
+    "/v1/whoami": (_Route("/v1/whoami", ("GET",), "read", "_read_whoami"),),
     # ops: list_collections (ops/library.py) + seed_counts/list_seeds (ops/analysis.py).
-    "/v1/taxonomy": _Route("/v1/taxonomy", ("GET",), "read", "_read_taxonomy"),
+    "/v1/taxonomy": (_Route("/v1/taxonomy", ("GET",), "read", "_read_taxonomy"),),
     # ops: browse_tags (ops/browse.py) + list_facets (ops/analysis.py).
-    "/v1/vocabulary": _Route("/v1/vocabulary", ("GET",), "read", "_read_vocabulary"),
+    "/v1/vocabulary": (_Route("/v1/vocabulary", ("GET",), "read", "_read_vocabulary"),),
     # op: browse_documents (ops/browse.py).
-    "/v1/documents": _Route("/v1/documents", ("GET",), "read", "_read_documents"),
+    "/v1/documents": (_Route("/v1/documents", ("GET",), "read", "_read_documents"),),
     # op: search (ops/browse.py).
-    "/v1/search": _Route("/v1/search", ("GET",), "read", "_read_search"),
+    "/v1/search": (_Route("/v1/search", ("GET",), "read", "_read_search"),),
     # op: list_facets (ops/analysis.py).
-    "/v1/facets": _Route("/v1/facets", ("GET",), "read", "_read_facets"),
+    "/v1/facets": (_Route("/v1/facets", ("GET",), "read", "_read_facets"),),
+    # The suggestion round trip. The GET is ``read`` (accepted suggestions are ordinary library
+    # data); the POST is ``annotate`` and only ever stages - the same gate as every agent output.
+    "/v1/suggestions": (
+        _Route("/v1/suggestions", ("GET",), "read", "_read_suggestions"),
+        _Route("/v1/suggestions", ("POST",), "annotate", "_write_suggestion"),
+    ),
     # Phase 2 seam.  The staging operations already exist (ops/staging.py); this phase returns 501.
-    "/v1/annotations": _Route("/v1/annotations", ("POST",), "annotate", "_write_annotations"),
+    "/v1/annotations": (
+        _Route(
+            "/v1/annotations",
+            ("POST",),
+            "annotate",
+            "_write_annotations",
+            implemented=WRITES_ENABLED,
+        ),
+    ),
 }
 
 _DOCUMENT_ROUTE = _Route(
@@ -438,43 +473,74 @@ _RELATED_ROUTE = _Route(
     "/v1/documents/{id}/related", ("GET",), "read", "_read_related"
 )
 _DOCUMENT_ANNOTATIONS_ROUTE = _Route(
-    "/v1/documents/{id}/annotations", ("POST",), "annotate", "_write_annotations"
+    "/v1/documents/{id}/annotations",
+    ("POST",),
+    "annotate",
+    "_write_annotations",
+    implemented=WRITES_ENABLED,
 )
 
 #: Every route this server serves, in the order ``GET /v1/contract`` lists them.  The contract is
 #: generated from this tuple, *not* from a second hand-written list, so a route added to (or
-#: removed from) the tables above cannot silently disappear from the self-description.
+#: removed from) the tables above cannot silently disappear from the self-description.  A path may
+#: appear twice when it carries two methods (``/v1/suggestions``), once per method.
 ROUTES: tuple[_Route, ...] = (
-    *_STATIC_ROUTES.values(),
+    *(route for routes in _STATIC_ROUTES.values() for route in routes),
     _DOCUMENT_ROUTE,
     _RELATED_ROUTE,
     _DOCUMENT_ANNOTATIONS_ROUTE,
 )
 
 
-def _match_route(path: str) -> tuple[_Route | None, dict[str, str]]:
-    """Resolve a URL path to a route template plus path parameters."""
+def _routes_for(path: str) -> tuple[_Route, ...]:
+    """Every route that serves ``path`` (one per method; empty when the path is unknown)."""
     normalized = path.rstrip("/") or "/"
     static = _STATIC_ROUTES.get(normalized)
     if static is not None:
-        return static, {}
+        return static
     segments = [segment for segment in normalized.split("/") if segment]
     if len(segments) == 3 and segments[0] == "v1" and segments[1] == "documents":
-        return _DOCUMENT_ROUTE, {"document_id": segments[2]}
+        return (_DOCUMENT_ROUTE,)
     if (
         len(segments) == 4
         and segments[0] == "v1"
         and segments[1] == "documents"
         and segments[3] == "related"
     ):
-        return _RELATED_ROUTE, {"document_id": segments[2]}
+        return (_RELATED_ROUTE,)
     if (
         len(segments) == 4
         and segments[0] == "v1"
         and segments[1] == "documents"
         and segments[3] == "annotations"
     ):
-        return _DOCUMENT_ANNOTATIONS_ROUTE, {"document_id": segments[2]}
+        return (_DOCUMENT_ANNOTATIONS_ROUTE,)
+    return ()
+
+
+def _path_params(route: _Route, path: str) -> dict[str, str]:
+    """The path parameters for a templated route; static routes have none."""
+    normalized = path.rstrip("/") or "/"
+    if route is _DOCUMENT_ROUTE or route is _RELATED_ROUTE or route is _DOCUMENT_ANNOTATIONS_ROUTE:
+        segments = [segment for segment in normalized.split("/") if segment]
+        if len(segments) >= 3:
+            return {"document_id": segments[2]}
+    return {}
+
+
+def _match_route(path: str, method: str | None = None) -> tuple[_Route | None, dict[str, str]]:
+    """Resolve a URL path (and optionally a method) to a route template plus path parameters.
+
+    With no ``method`` the first route for the path is returned, which is what a router-identity
+    test wants; the request path always passes the method so ``GET`` and ``POST`` on one path can
+    carry different scopes.
+    """
+    routes = _routes_for(path)
+    if not routes:
+        return None, {}
+    for route in routes:
+        if method is None or method in route.methods:
+            return route, _path_params(route, path)
     return None, {}
 
 
@@ -484,8 +550,8 @@ def _match_route(path: str) -> tuple[_Route | None, dict[str, str]]:
 #: One line per scope explaining what it unlocks.  Prose for an agent, not enforcement: the ordering
 #: itself lives in ``tokens.covers`` and the ranks/labels come from ``tokens.SCOPES``.
 _SCOPE_ALLOWS = {
-    "read": "读取全部只读端点：whoami、contract、taxonomy、vocabulary、documents、search、facets",
-    "annotate": "在 read 之上提交批注：整篇摘要、标签、实体、按小节的主题",
+    "read": "读取全部只读端点：whoami、contract、implementation、taxonomy、vocabulary、documents、search、facets、suggestions",
+    "annotate": "在 read 之上提交优化建议（POST /v1/suggestions）与批注：整篇摘要、标签、实体、按小节的主题",
     "content": "在 annotate 之上提交正文补充与变更提案；仍需用户在「待审核变更」里接受，永不直接写库",
 }
 
@@ -513,11 +579,12 @@ def _param_spec(
     return {"name": name, "type": type_, "required": bool(required), "default": default}
 
 
-#: The prose half of the contract, keyed by route template.  ``_endpoint_entry`` combines each entry
-#: with the *live* route table (method, path, scope, availability), so only the parts that cannot be
-#: read from code are written by hand here.
-_ENDPOINT_SPECS: dict[str, _EndpointSpec] = {
-    "/v1/contract": _EndpointSpec(
+#: The prose half of the contract, keyed by ``(method, path)``.  ``_endpoint_entry`` combines each
+#: entry with the *live* route table (method, path, scope, availability), so only the parts that
+#: cannot be read from code are written by hand here.  The compound key is what lets one path carry
+#: two documented methods (``GET`` and ``POST /v1/suggestions``).
+_ENDPOINT_SPECS: dict[tuple[str, str], _EndpointSpec] = {
+    ("GET", "/v1/contract"): _EndpointSpec(
         "本份契约：鉴权、调用顺序、全部端点、请求体、错误码与限制；加 ?format=markdown 返回可读文本。",
         (_param_spec("format", "string", default="json"),),
         {
@@ -531,7 +598,32 @@ _ENDPOINT_SPECS: dict[str, _EndpointSpec] = {
             "workflow": [{"step": 1, "path": "/v1/whoami"}],
         },
     ),
-    "/v1/whoami": _EndpointSpec(
+    ("GET", "/v1/implementation"): _EndpointSpec(
+        "本检出的实现报告：按领域的能力（附模块）、已记录的实测数字、已知限制、API 做不到的事，以及无法确认的未知项。",
+        (),
+        {
+            "schema_version": SCHEMA_VERSION,
+            "live": {"status": "available", "counts": {"documents": 128, "chunks": 2048}},
+            "capabilities": [
+                {
+                    "area": "import",
+                    "status": "available",
+                    "summary": "把 Markdown 导入本机 SQLite……",
+                    "evidence": "ops/maintenance.py（_op_import）· sync.py",
+                }
+            ],
+            "measurements": {
+                "items": [
+                    {"id": "query_hybrid", "value": 6.4, "unit": "ms", "source": "…"}
+                ]
+            },
+            "known_limitations": [{"id": "annotations_501", "status": "confirmed"}],
+            "cannot": ["直接写入或修改文档正文……"],
+            "unknown": [{"id": "current_machine_latency", "status": "unknown"}],
+            "how_to_suggest": {"endpoint": "POST /v1/suggestions", "scope": "annotate"},
+        },
+    ),
+    ("GET", "/v1/whoami"): _EndpointSpec(
         "令牌范围、API/程序版本、实例 id、打码后的数据库路径与库的计数。",
         (),
         {
@@ -543,7 +635,7 @@ _ENDPOINT_SPECS: dict[str, _EndpointSpec] = {
             "db": {"path": "C:/…/knowledge.db", "bytes": 1048576},
         },
     ),
-    "/v1/taxonomy": _EndpointSpec(
+    ("GET", "/v1/taxonomy"): _EndpointSpec(
         "分类树，含说明、种子数、文档数与子分类。",
         (_param_spec("limit", "integer", default=MAX_TAXONOMY_LIMIT),),
         {
@@ -561,7 +653,7 @@ _ENDPOINT_SPECS: dict[str, _EndpointSpec] = {
             ],
         },
     ),
-    "/v1/vocabulary": _EndpointSpec(
+    ("GET", "/v1/vocabulary"): _EndpointSpec(
         "已有标签，以及 keyword/entity/label 等维度的取值与文档数。",
         (_param_spec("top", "integer", default=60),),
         {
@@ -580,7 +672,7 @@ _ENDPOINT_SPECS: dict[str, _EndpointSpec] = {
             ],
         },
     ),
-    "/v1/documents": _EndpointSpec(
+    ("GET", "/v1/documents"): _EndpointSpec(
         "文档分页列表（标题、相对路径、mtime、块数、标签）；summary 与 headings 暂不可用。",
         (
             _param_spec("limit", "integer", default=50),
@@ -606,7 +698,7 @@ _ENDPOINT_SPECS: dict[str, _EndpointSpec] = {
             "unsupported": ["summary", "headings"],
         },
     ),
-    "/v1/search": _EndpointSpec(
+    ("GET", "/v1/search"): _EndpointSpec(
         "按关键词/向量检索块，返回 chunk_id、文档、标题路径、分数与截断后的摘录。",
         (
             _param_spec("q", "string", required=True),
@@ -632,7 +724,7 @@ _ENDPOINT_SPECS: dict[str, _EndpointSpec] = {
             "errors": [],
         },
     ),
-    "/v1/facets": _EndpointSpec(
+    ("GET", "/v1/facets"): _EndpointSpec(
         "维度摘要，或某个维度的取值与文档数。",
         (
             _param_spec("dimension", "string"),
@@ -647,7 +739,61 @@ _ENDPOINT_SPECS: dict[str, _EndpointSpec] = {
             "limit": MAX_FACET_LIMIT,
         },
     ),
-    "/v1/documents/{id}": _EndpointSpec(
+    ("GET", "/v1/suggestions"): _EndpointSpec(
+        "按状态列出优化建议：pending/rejected 来自暂存区，accepted/implemented 来自 optimization_suggestions。",
+        (_param_spec("status", "string", default="pending"),),
+        {
+            "status": "pending",
+            "count": 1,
+            "counts": {
+                "pending": 1,
+                "accepted": 0,
+                "rejected": 0,
+                "implemented": 0,
+            },
+            "suggestions": [
+                {
+                    "id": 7,
+                    "staged_id": 7,
+                    "live_id": None,
+                    "area": "retrieval",
+                    "title": "为相关文档建一个真正的相似度索引",
+                    "detail": "现在 related 只是标题检索。",
+                    "evidence": "GET /v1/documents/{id}/related 的 method=search_title",
+                    "expected_effect": "相关文档不再依赖标题用词。",
+                    "severity": "medium",
+                    "severity_label": "中",
+                    "status": "pending",
+                    "status_label": "待确认",
+                    "source": "agent",
+                    "created_at": "2026-10-18T12:00:00+00:00",
+                    "reviewed_at": "",
+                    "actions": ["accept", "reject"],
+                }
+            ],
+            "severities": [{"key": "medium", "label": "中"}],
+            "statuses": [{"key": "pending", "label": "待确认"}],
+        },
+    ),
+    ("POST", "/v1/suggestions"): _EndpointSpec(
+        "提交一条优化建议（scope=annotate）：只进暂存区，不写库；用户接受后才写入 optimization_suggestions。",
+        (),
+        {
+            "staged": True,
+            "result": "staged",
+            "state": "pending",
+            "suggestion": {
+                "id": 7,
+                "area": "retrieval",
+                "title": "为相关文档建一个真正的相似度索引",
+                "severity": "medium",
+                "status": "pending",
+            },
+            "counts": {"pending": 1, "accepted": 0, "rejected": 0, "implemented": 0},
+            "review": "先进「待审核变更」/「优化建议」；接受后才记录，拒绝会被记住且不再提议。",
+        },
+    ),
+    ("GET", "/v1/documents/{id}"): _EndpointSpec(
         "单篇详情：元数据、当前分类、facets（含 chunk_id 与标题路径）与归档建议。",
         (_param_spec("id", "integer", required=True),),
         {
@@ -673,7 +819,7 @@ _ENDPOINT_SPECS: dict[str, _EndpointSpec] = {
             "unsupported": ["mtime", "chunks"],
         },
     ),
-    "/v1/documents/{id}/related": _EndpointSpec(
+    ("GET", "/v1/documents/{id}/related"): _EndpointSpec(
         "按标题检索找相似文档（不含自己）；method 字段说明这是标题检索的近似。",
         (
             _param_spec("id", "integer", required=True),
@@ -689,7 +835,7 @@ _ENDPOINT_SPECS: dict[str, _EndpointSpec] = {
             "notes": ["related documents come from a title search"],
         },
     ),
-    "/v1/annotations": _EndpointSpec(
+    ("POST", "/v1/annotations"): _EndpointSpec(
         "提交批注（先暂存待审）；本版本返回 501 not_implemented，请求体见 payloads.annotations。",
         (),
         {
@@ -701,7 +847,7 @@ _ENDPOINT_SPECS: dict[str, _EndpointSpec] = {
             }
         },
     ),
-    "/v1/documents/{id}/annotations": _EndpointSpec(
+    ("POST", "/v1/documents/{id}/annotations"): _EndpointSpec(
         "给单篇文档提交批注（先暂存待审）；本版本返回 501 not_implemented。",
         (_param_spec("id", "integer", required=True),),
         {
@@ -717,28 +863,42 @@ _ENDPOINT_SPECS: dict[str, _EndpointSpec] = {
 
 
 def _route_availability(route: _Route) -> str:
-    """``live`` for the read routes; the annotation seam is ``not_implemented`` until phase 2."""
-    if route.methods == ("GET",):
-        return "live"
-    return "live" if WRITES_ENABLED else "not_implemented"
+    """``live`` unless the route is the not-yet-enabled annotation seam.
+
+    Derived from the route's own ``implemented`` flag, which is ``WRITES_ENABLED`` for the two
+    annotation routes: the handlers, the contract and any readiness check therefore cannot disagree
+    about whether writes are open.
+    """
+    return "live" if route.implemented else "not_implemented"
+
+
+def _route_row(route: _Route) -> dict:
+    """The route's identity: what ``/v1/implementation`` and the contract both publish."""
+    return {
+        "method": route.methods[0],
+        "path": route.template,
+        "scope_required": route.scope,
+        "availability": _route_availability(route),
+    }
 
 
 def _endpoint_entry(route: _Route) -> dict:
     """One contract entry, combining the live route table with its hand-written prose."""
-    spec = _ENDPOINT_SPECS.get(route.template)
+    # Keyed by (method, path): one path can carry two methods with different scopes, and each one
+    # needs its own description and example. A missing spec would make the self-description lie by
+    # omission, so it fails loudly instead of emitting a half-written entry.
+    spec = _ENDPOINT_SPECS.get((route.methods[0], route.template))
     if spec is None:
-        # A route without prose would make the self-description lie by omission; fail loudly.
-        raise RuntimeError(f"no contract description for route {route.template}")
+        raise RuntimeError(
+            f"no contract description for route {route.methods[0]} {route.template}"
+        )
     return {
-        "method": route.methods[0],
-        "path": route.template,
+        **_route_row(route),
         "params": [dict(param) for param in spec.params],
         "reply": {
             "description": spec.description,
             "example": dict(spec.example),
         },
-        "scope_required": route.scope,
-        "availability": _route_availability(route),
     }
 
 
@@ -758,6 +918,7 @@ def _agent_brief(url: str, instance: str) -> str:
             "接着 GET /v1/documents（用 query / since / limit 缩小范围）拿文档 id，再 GET /v1/documents/{id} 看详情与 facets。",
             "GET /v1/documents/{id}/related 找相邻文档补充上下文；最后把结果 POST 到 /v1/annotations。",
             "写入是「暂存待审」：批注先进「待审核变更」，用户逐条接受后才落库；本版本两个批注接口返回 501，重试无用。",
+            "想改进这个工具本身时：先 GET /v1/implementation 读能力清单、已记录的实测数字与已知限制，再用 POST /v1/suggestions 提交建议；建议同样先进暂存区，用户接受后才记录。",
             "任何范围都不能直接改正文；content 范围能做的也只是变更提案，同样要人工审阅。",
             "批注请求体：documents[] 里放 id、summary、tags、entities、enrich，以及按小节给的 sections（chunk_id + topic + labels）。",
             "chunk_id 只能取自 GET /v1/documents/{id} 返回的 facets；labels 只能取自 GET /v1/vocabulary 的分类。",
@@ -825,6 +986,26 @@ _WRITE_PAYLOADS = {
             ]
         },
     },
+    "suggestions": {
+        "description": "POST /v1/suggestions 的请求体（scope=annotate）；只进暂存区，"
+        "接受后才写入 optimization_suggestions。severity 取 low / medium / high（默认 medium）。",
+        "schema": {
+            "area": "string（建议的方向，例如 import / analysis / retrieval / categories / review_gate / api）",
+            "title": "string（一句话建议，必填）",
+            "detail": "string（具体怎么做，可选）",
+            "evidence": "string（你在库或接口里看到的依据，可选）",
+            "severity": "string（low | medium | high，默认 medium）",
+            "expected_effect": "string（预期改善什么，可选）",
+        },
+        "example": {
+            "area": "retrieval",
+            "title": "为相关文档建一个真正的相似度索引",
+            "detail": "现在 /v1/documents/{id}/related 只是用标题做检索，标题不相似的文档找不到。",
+            "evidence": "GET /v1/documents/{id}/related 的回复里 method=search_title。",
+            "severity": "medium",
+            "expected_effect": "相关文档不再依赖标题用词。",
+        },
+    },
     "file_inbox_result": {
         "description": "文件收件箱：任务目录下 out/result.json 的格式；吸收后同样进入「待审核变更」。",
         "schema": _documents_payload_schema(),
@@ -849,7 +1030,8 @@ _ERROR_CODES: tuple[dict, ...] = (
     {
         "status": 400,
         "code": "invalid_parameter",
-        "meaning": "参数不合法：未知 mode/format、无法解析的 since 或 document id。",
+        "meaning": "参数不合法：未知 mode/format/status/severity、无法解析的 since 或 document id，"
+        "或建议字段缺失/超长。",
     },
     {"status": 400, "code": "invalid_json", "meaning": "POST 体不是 JSON 对象。"},
     {
@@ -919,6 +1101,7 @@ def build_contract(*, url: str, discovery_file: str, instance: str) -> dict:
         "writes": {
             "enabled": WRITES_ENABLED,
             "annotations": "live" if WRITES_ENABLED else "not_implemented",
+            "suggestions": "staged_until_accepted",
             "content": "proposals_only",
         },
         "agent_brief": _agent_brief(url, instance),
@@ -1411,29 +1594,32 @@ class ApiServer:
         parsed = urlsplit(target)
         path = unquote(parsed.path) or "/"
         query = parse_qs(parsed.query, keep_blank_values=True)
-        route, params = _match_route(path)
-        if route is None:
+        routes = _routes_for(path)
+        if not routes:
             return (
                 _error(404, "not_found", f"unknown endpoint: {path}"),
                 path,
                 None,
             )
+        allowed = tuple(method for route in routes for method in route.methods)
+        route = next((item for item in routes if method in item.methods), None)
 
         token, failure = self._authenticate(headers, query)
         if failure is not None:
-            return failure, route.template, token
+            return failure, routes[0].template, token
 
-        if method not in route.methods:
+        if route is None:
             return (
                 _error(
                     405,
                     "method_not_allowed",
-                    f"{method} is not allowed on {route.template}",
-                    headers={"Allow": ", ".join(route.methods)},
+                    f"{method} is not allowed on {routes[0].template}",
+                    headers={"Allow": ", ".join(allowed)},
                 ),
-                route.template,
+                routes[0].template,
                 token,
             )
+        params = _path_params(route, path)
 
         if not covers(token.scope, route.scope):
             return (
@@ -1466,6 +1652,7 @@ class ApiServer:
         except Exception:  # noqa: BLE001
             logger.warning("could not record token use", exc_info=True)
 
+        request_body: dict = {}
         if method in ("POST", "PUT", "PATCH") and body:
             try:
                 parsed_body = json.loads(body.decode("utf-8"))
@@ -1481,10 +1668,11 @@ class ApiServer:
                     route.template,
                     token,
                 )
+            request_body = parsed_body
 
         try:
             handler = getattr(self, route.handler)
-            response = handler(query, params, token)
+            response = handler(query, params, token, request_body)
         except HttpError as exc:
             response = exc.to_response()
         except Exception as exc:  # noqa: BLE001 - the client gets the type, never a traceback
@@ -1561,7 +1749,7 @@ class ApiServer:
     # ---------------------------------------------------------------------- reads
 
     def _read_whoami(
-        self, query: Mapping[str, list[str]], params: dict, token: ApiToken
+        self, query: Mapping[str, list[str]], params: dict, token: ApiToken, body: dict
     ) -> _Response:
         """Scope, masked database path, version and counts.
 
@@ -1569,7 +1757,7 @@ class ApiServer:
         chunks/embeddings plus db_path, db_bytes, vectors and model_id.  There is no version
         operation, so the API/app versions are supplied here.  The token is already checked.
         """
-        del query, params
+        del query, params, body
         stats = _as_dict(self._dispatch("stats", {}))
         db_path = stats.get("db_path") or getattr(self.service, "db_path", None)
         counts = {
@@ -1614,8 +1802,53 @@ class ApiServer:
             },
         )
 
+    def _read_implementation(
+        self, query: Mapping[str, list[str]], params: dict, token: ApiToken, body: dict
+    ) -> _Response:
+        """The factual implementation report: capabilities, measurements, limitations, unknowns.
+
+        The static half lives in :mod:`knowledge_base.implementation` (so a test can assert what it
+        claims without an HTTP request); this handler adds the two things only the live server
+        knows: the route rows generated from :data:`ROUTES`, and the optional library counts from
+        the ``stats`` operation.  A failing/absent ``stats`` is rendered as ``status: unknown``
+        rather than a 500: the report is still useful without it, and a zero would read as an
+        empty library.
+        """
+        del query, params, token, body
+        live: dict | None = None
+        try:
+            stats = _as_dict(self._dispatch("stats", {}))
+            live = {
+                "counts": {
+                    key: int(stats.get(key) or 0)
+                    for key in (
+                        "sources",
+                        "documents",
+                        "deleted_documents",
+                        "chunks",
+                        "embeddings",
+                    )
+                },
+                "model": {
+                    "id": stats.get("model_id"),
+                    "vectors": bool(stats.get("vectors")),
+                },
+                "db_bytes": int(stats.get("db_bytes") or 0),
+            }
+        except Exception:  # noqa: BLE001 - unknown is a valid answer, a 500 is not
+            logger.debug("implementation: stats unavailable", exc_info=True)
+            live = None
+        return _Response(
+            200,
+            build_implementation(
+                schema_version=SCHEMA_VERSION,
+                endpoints=[_route_row(route) for route in ROUTES],
+                live=live,
+            ),
+        )
+
     def _read_contract(
-        self, query: Mapping[str, list[str]], params: dict, token: ApiToken
+        self, query: Mapping[str, list[str]], params: dict, token: ApiToken, body: dict
     ) -> _Response:
         """The self-description: what this service is and how to call it.
 
@@ -1625,7 +1858,7 @@ class ApiServer:
         ``text/markdown`` content type - useful for a human and for a model that reads prose better
         than JSON.  Authentication and the ``read`` scope are enforced by the shared request path.
         """
-        del params, token
+        del params, token, body
         contract = build_contract(
             url=self._url or "",
             discovery_file=str(self.discovery_path),
@@ -1643,7 +1876,7 @@ class ApiServer:
         raise HttpError(400, "invalid_parameter", "format must be json or markdown")
 
     def _read_taxonomy(
-        self, query: Mapping[str, list[str]], params: dict, token: ApiToken
+        self, query: Mapping[str, list[str]], params: dict, token: ApiToken, body: dict
     ) -> _Response:
         """The collection tree with description, seed counts and per-category counts.
 
@@ -1652,7 +1885,7 @@ class ApiServer:
         counts; ``list_seeds`` (same module) supplies the description text and sample seed texts.
         The tree is assembled here because no operation returns the hierarchy as a tree.
         """
-        del params, token
+        del params, token, body
         limit = _clamp_int(
             _param(query, "limit", str(MAX_TAXONOMY_LIMIT)),
             default=MAX_TAXONOMY_LIMIT,
@@ -1762,7 +1995,7 @@ class ApiServer:
         )
 
     def _read_vocabulary(
-        self, query: Mapping[str, list[str]], params: dict, token: ApiToken
+        self, query: Mapping[str, list[str]], params: dict, token: ApiToken, body: dict
     ) -> _Response:
         """Used tags/keywords with frequencies plus entity/label values and samples.
 
@@ -1772,7 +2005,7 @@ class ApiServer:
         counts.  Values are counted in *documents*, matching what the operation returns; the field
         is named ``count`` on the wire.
         """
-        del params, token
+        del params, token, body
         top = _clamp_int(
             _param(query, "top", "60"),
             default=60,
@@ -1841,7 +2074,7 @@ class ApiServer:
         )
 
     def _read_documents(
-        self, query: Mapping[str, list[str]], params: dict, token: ApiToken
+        self, query: Mapping[str, list[str]], params: dict, token: ApiToken, body: dict
     ) -> _Response:
         """Browse documents, optionally filtered by a title/path substring and mtime.
 
@@ -1852,7 +2085,7 @@ class ApiServer:
         exposes chunks for a list of documents - so those fields are empty and named in
         ``unsupported`` rather than invented here.  ``abs_path`` is omitted on purpose.
         """
-        del params, token
+        del params, token, body
         limit = _clamp_int(
             _param(query, "limit", "50"),
             default=50,
@@ -1912,7 +2145,7 @@ class ApiServer:
         )
 
     def _read_document_detail(
-        self, query: Mapping[str, list[str]], params: dict, token: ApiToken
+        self, query: Mapping[str, list[str]], params: dict, token: ApiToken, body: dict
     ) -> _Response:
         """Metadata, facets, current labels and whatever chunk data the operations expose.
 
@@ -1924,7 +2157,7 @@ class ApiServer:
         and ``chunks_available`` is false; adding ``chunks_for_document`` as an operation is the
         clean wiring step, not a second query path inside the server.
         """
-        del query, token
+        del query, token, body
         document_id = _parse_document_id(params.get("document_id"))
         detail = self._document_detail(document_id)
         facets_reply = _as_dict(
@@ -1989,7 +2222,7 @@ class ApiServer:
         return _Response(200, payload)
 
     def _read_related(
-        self, query: Mapping[str, list[str]], params: dict, token: ApiToken
+        self, query: Mapping[str, list[str]], params: dict, token: ApiToken, body: dict
     ) -> _Response:
         """Documents similar to one document.
 
@@ -1999,7 +2232,7 @@ class ApiServer:
         de-duplicates by document id.  That is an honest approximation, not a dedicated relation
         index; see the ``method`` field in the reply and the report.
         """
-        del token
+        del token, body
         document_id = _parse_document_id(params.get("document_id"))
         k = _clamp_int(
             _param(query, "k", "5"),
@@ -2061,7 +2294,7 @@ class ApiServer:
         )
 
     def _read_search(
-        self, query: Mapping[str, list[str]], params: dict, token: ApiToken
+        self, query: Mapping[str, list[str]], params: dict, token: ApiToken, body: dict
     ) -> _Response:
         """Retrieval over chunks with chunk ids.
 
@@ -2070,7 +2303,7 @@ class ApiServer:
         start_line/end_line.  Bodies are truncated to an excerpt; full chunk text stays out of the
         HTTP payload.  Invalid modes are rejected before dispatch.
         """
-        del params, token
+        del params, token, body
         search_text = _param(query, "q") or _param(query, "query")
         if not search_text:
             raise HttpError(400, "invalid_parameter", "q is required")
@@ -2127,7 +2360,7 @@ class ApiServer:
         )
 
     def _read_facets(
-        self, query: Mapping[str, list[str]], params: dict, token: ApiToken
+        self, query: Mapping[str, list[str]], params: dict, token: ApiToken, body: dict
     ) -> _Response:
         """Facet dimensions, or the values of one dimension with document counts.
 
@@ -2136,7 +2369,7 @@ class ApiServer:
         ``{value, documents}``.  The wire names are ``distinct_values`` and ``count`` so they are
         not confused with a list of value strings.
         """
-        del params, token
+        del params, token, body
         dimension = _param(query, "dimension")
         limit = _clamp_int(
             _param(query, "limit", str(MAX_FACET_LIMIT)),
@@ -2174,8 +2407,110 @@ class ApiServer:
             },
         )
 
+    def _read_suggestions(
+        self, query: Mapping[str, list[str]], params: dict, token: ApiToken, body: dict
+    ) -> _Response:
+        """List optimisation suggestions by status.
+
+        op mapping: ``optimization_suggestions`` (``ops/optimization.py``).  ``pending`` and
+        ``rejected`` are read from the staging table (no live row exists for either), ``accepted``
+        and ``implemented`` from ``optimization_suggestions``.  ``all`` merges the two sources;
+        each item names its ``staged_id`` or ``live_id`` so a client knows which row it holds.
+        """
+        del params, token, body
+        status = _param(query, "status", "pending").strip().lower()
+        if status not in ("pending", "accepted", "rejected", "implemented", "all"):
+            raise HttpError(
+                400,
+                "invalid_parameter",
+                "status must be pending, accepted, rejected, implemented or all",
+            )
+        reply = _as_dict(self._dispatch("optimization_suggestions", {"status": status}))
+        return _Response(
+            200,
+            {
+                "status": status,
+                "count": int(reply.get("count") or 0),
+                "counts": _as_dict(reply.get("counts")),
+                "suggestions": _as_list(reply.get("suggestions")),
+                "severities": _as_list(reply.get("severities")),
+                "statuses": _as_list(reply.get("statuses")),
+            },
+        )
+
+    def _write_suggestion(
+        self, query: Mapping[str, list[str]], params: dict, token: ApiToken, body: dict
+    ) -> _Response:
+        """Stage one optimisation suggestion. **No live row is written here.**
+
+        op mapping: ``submit_optimization_suggestion`` (``ops/optimization.py``), which creates the
+        staged row and its batch; acceptance is a separate, user-driven step.  Validation happens
+        before dispatch so a missing/oversized field is a 400 with the field's name, not a 500 from
+        inside an operation.  201 means "a new staged item was created"; 200 means the same
+        suggestion was already staged, or was rejected earlier and is remembered (``remembered``).
+        """
+        del query, params, token
+        area = str(body.get("area") or "").strip()
+        title = str(body.get("title") or "").strip()
+        if not area:
+            raise HttpError(400, "invalid_parameter", "area is required")
+        if not title:
+            raise HttpError(400, "invalid_parameter", "title is required")
+        severity = str(body.get("severity") or "medium").strip().lower()
+        if severity not in SUGGESTION_SEVERITIES:
+            raise HttpError(
+                400, "invalid_parameter", "severity must be low, medium or high"
+            )
+        limits = {
+            "area": MAX_SUGGESTION_AREA_CHARS,
+            "title": MAX_SUGGESTION_TITLE_CHARS,
+            "detail": MAX_SUGGESTION_TEXT_CHARS,
+            "evidence": MAX_SUGGESTION_TEXT_CHARS,
+            "expected_effect": MAX_SUGGESTION_TEXT_CHARS,
+        }
+        for field, limit in limits.items():
+            value = body.get(field)
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise HttpError(400, "invalid_parameter", f"{field} must be a string")
+            if len(value) > limit:
+                raise HttpError(
+                    400,
+                    "invalid_parameter",
+                    f"{field} exceeds {limit} characters",
+                )
+        reply = _as_dict(
+            self._dispatch(
+                "submit_optimization_suggestion",
+                {
+                    "area": area,
+                    "title": title,
+                    "detail": body.get("detail") or "",
+                    "evidence": body.get("evidence") or "",
+                    "severity": severity,
+                    "expected_effect": body.get("expected_effect") or "",
+                },
+            )
+        )
+        staged = bool(reply.get("staged"))
+        return _Response(
+            201 if staged else 200,
+            {
+                "staged": staged,
+                "result": str(reply.get("result") or ""),
+                "state": "pending",
+                "suggestion": reply.get("suggestion"),
+                "counts": _as_dict(reply.get("counts")),
+                "review": (
+                    "先进「待审核变更」/「优化建议」；用户接受后才写入 optimization_suggestions，"
+                    "拒绝会被记住且同一建议不再被提议。"
+                ),
+            },
+        )
+
     def _write_annotations(
-        self, query: Mapping[str, list[str]], params: dict, token: ApiToken
+        self, query: Mapping[str, list[str]], params: dict, token: ApiToken, body: dict
     ) -> _Response:
         """The phase-2 seam: annotation writes are not accepted yet.
 
@@ -2184,7 +2519,7 @@ class ApiServer:
         staging operations in ``ops/staging.py`` (``staged_changes`` and its accept/reject
         siblings), preserving the review gate.
         """
-        del query
+        del query, body
         extra: dict[str, object] = {"phase": "next", "accepted": False}
         raw_id = params.get("document_id")
         if raw_id is not None:
@@ -2336,14 +2671,18 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
                 extra={"type": type(exc).__name__},
             )
             body = self._encode(response.payload, response.content_type)
+        # Record the call *before* the response body becomes visible. In a ``finally`` the client
+        # could read the completed response and check the audit hook before this thread was
+        # scheduled again - a real race on a slow (2-core) runner, and the reason a test could see
+        # only one record for two calls. A disconnect during the write still keeps the record: it
+        # describes the attempt and the status it was answering with.
+        self.api._record_audit(
+            started, endpoint, method, response.status, token, len(body)
+        )
         try:
             self._send(response, body, head_only=(method == "HEAD"))
         except (BrokenPipeError, ConnectionResetError, OSError):
             logger.debug("client disconnected before the response was sent")
-        finally:
-            self.api._record_audit(
-                started, endpoint, method, response.status, token, len(body)
-            )
 
 
 def _iter_lists(value: object):

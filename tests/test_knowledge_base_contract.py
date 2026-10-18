@@ -240,37 +240,37 @@ def test_workflow_is_the_agreed_order_with_a_reason_per_step(api) -> None:
 def test_every_route_in_the_server_appears_exactly_once(api) -> None:
     endpoints = contract(api)["endpoints"]
 
-    expected = {route.template: route for route in ROUTES}
-    paths = [entry["path"] for entry in endpoints]
-    assert len(ROUTES) == len(expected), "ROUTES must contain each template once"
-    assert len(paths) == len(set(paths)), "one contract entry per route"
-    assert set(paths) == set(expected)
+    # One entry per (method, path): a path may legitimately carry two methods with different
+    # scopes (GET/POST /v1/suggestions), and each of them needs its own documented entry.
+    expected = {(route.methods[0], route.template): route for route in ROUTES}
+    keys = [(entry["method"], entry["path"]) for entry in endpoints]
+    assert len(ROUTES) == len(expected), "ROUTES must contain each (method, template) once"
+    assert len(keys) == len(set(keys)), "one contract entry per (method, path)"
+    assert set(keys) == set(expected)
 
     for route in ROUTES:
         # The path the contract publishes must be resolvable by the router, and resolve to *this*
         # route: a typo in the prose half cannot produce a documented-but-unroutable endpoint.
         concrete = route.template.replace("{id}", "1")
-        matched, _params = _match_route(concrete)
+        matched, _params = _match_route(concrete, route.methods[0])
         assert matched is route
 
     for entry in endpoints:
-        assert entry["method"] in expected[entry["path"]].methods
+        assert entry["method"] in expected[(entry["method"], entry["path"])].methods
 
 
 def test_each_endpoint_entry_matches_the_route_it_documents(api) -> None:
     endpoints = contract(api)["endpoints"]
-    by_path = {entry["path"]: entry for entry in endpoints}
+    by_key = {(entry["method"], entry["path"]): entry for entry in endpoints}
 
     for route in ROUTES:
-        entry = by_path[route.template]
+        entry = by_key[(route.methods[0], route.template)]
         assert entry["method"] == route.methods[0]
         assert entry["scope_required"] == route.scope
 
-        expected_availability = (
-            "live"
-            if route.methods == ("GET",) or WRITES_ENABLED
-            else "not_implemented"
-        )
+        # Availability is the route's own ``implemented`` flag (WRITES_ENABLED for the annotation
+        # seam), so the contract, the handler and a future readiness check cannot disagree.
+        expected_availability = "live" if route.implemented else "not_implemented"
         assert entry["availability"] == expected_availability
 
         placeholders = set(PLACEHOLDER.findall(route.template))

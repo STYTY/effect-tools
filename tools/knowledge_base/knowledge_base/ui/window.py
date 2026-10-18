@@ -31,6 +31,7 @@ from knowledge_base.ui.analysis import AnalysisMixin
 from knowledge_base.ui.browse import BrowseMixin
 from knowledge_base.ui.constants import HEADLESS, HEAVY_OPS, ROLE_ID, asset_icon
 from knowledge_base.ui.help import HelpMixin
+from knowledge_base.ui.optimization import OptimizationMixin
 from knowledge_base.ui.panels import (
     RESULTS_COLUMN_MAX_PX,
     TREE_COLUMN_MAX_PX,
@@ -75,6 +76,7 @@ class KnowledgeBaseWindow(
     SuggestionsMixin,
     AgentQueueMixin,
     StagedReviewMixin,
+    OptimizationMixin,
     ReviewMixin,
     HelpMixin,
     SettingsMixin,
@@ -142,6 +144,13 @@ class KnowledgeBaseWindow(
         self.staged_tree = None
         self._staged_payload: dict = {}
         self._staged_counts: dict = {}
+        #: 优化建议 surface (the agent's suggestions about the tool itself) and the last reply.
+        self.optimization_dialog = None
+        self.optimization_tree = None
+        self._optimization_payload: dict = {}
+        self._optimization_items: list[dict] = []
+        self._optimization_by_id: dict[str, dict] = {}
+        self._optimization_counts: dict = {}
         self._lock_target_chunk_id: int | None = None
         self._lock_target_locked = False
         self.facets_ready = False
@@ -543,6 +552,7 @@ class KnowledgeBaseWindow(
         self.run_light("proposal_counts")
         self.run_light("agent_queue")
         self.run_light("staged_counts")
+        self.run_light("optimization_counts")
         self.run_light("seed_counts")
 
     # ------------------------------------------------------------- 定时扫描 (periodic watch)
@@ -837,6 +847,12 @@ class KnowledgeBaseWindow(
             "accept_staged_changes": self._finish_accept_staged,
             "reject_staged_changes": self._finish_reject_staged,
             "clear_staged_rejections": self._finish_clear_staged_rejections,
+            # 优化建议: its own queue with its own lifecycle (pending → accepted → implemented).
+            "optimization_suggestions": self._finish_optimization_suggestions,
+            "optimization_counts": self._finish_optimization_counts,
+            "optimization_accept": self._finish_optimization_write,
+            "optimization_reject": self._finish_optimization_write,
+            "optimization_implement": self._finish_optimization_write,
             "set_auto_analyze": self._finish_set_auto_analyze,
             "agent_queue": self._finish_agent_queue,
             "set_agent_queue": self._finish_agent_queue,

@@ -279,10 +279,21 @@ def _select_document(window, app: QApplication, document_id: int) -> bool:
     if not _wait(app, lambda: _browse_row(window, document_id) is not None):
         return False
     window.browse_view.setCurrentItem(_browse_row(window, document_id))
-    return _wait(
+    selected = _wait(
         app,
         lambda: (window._current_document or {}).get("id") == document_id
         and bool(window.facets_label.text()),
+    )
+    if not selected:
+        return False
+    # Selecting a document asks for its text *and* its facets; the text reply deliberately asks for
+    # the facets again (a document opened from search does not go through the browser), so a second
+    # identical reply can still be on its way after the label is filled. The tests below render a
+    # synthetic reply and must not race that background refresh - on a slow runner it landed after
+    # the synthetic render and put the previous rows back.
+    return _wait(
+        app,
+        lambda: not ({"read_file", "document_facets"} & set(window._purpose)),
     )
 
 
@@ -432,9 +443,20 @@ def test_a_citation_is_shown_on_hover_and_source_labels_the_score(corpus, window
         window.structured_toggle.click()
         _pump(app, 0.05)
 
-    value = window.structured_body.findChildren(QLabel, "structuredValue")[0]
+    # Locate the row by its value, not by being the first label in the body: the contract is
+    # "this value carries this citation", and row order is not part of it.
+    value = next(
+        (
+            label
+            for label in window.structured_body.findChildren(QLabel, "structuredValue")
+            if label.text() == "回退步骤与校验点"
+        ),
+        None,
+    )
+    assert value is not None, "the rendered row must be the one the reply carried"
     assert value.toolTip().endswith(f"原文：{quote}")
-    score = window.structured_body.findChildren(QLabel, "structuredScore")[0]
+    score = value.parentWidget().findChild(QLabel, "structuredScore")
+    assert score is not None
     assert score.text() == "置信度 0.88", "source=agent must be labelled 置信度"
     assert f"原文：{quote}" in score.toolTip()
     # The other honest label, from the same stored-source rule.

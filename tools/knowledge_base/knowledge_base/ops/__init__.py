@@ -19,6 +19,7 @@ from knowledge_base.ops.export import ExportOps
 from knowledge_base.ops.library import LibraryOps
 from knowledge_base.ops.maintenance import MaintenanceOps
 from knowledge_base.ops.model import ModelOps
+from knowledge_base.ops.optimization import OptimizationOps
 from knowledge_base.ops.registry import HEAVY_OPS, LIGHT_OPS, OPS, Operation, Progress, op
 from knowledge_base.ops.review import ReviewOps
 from knowledge_base.ops.staging import StagingOps
@@ -37,6 +38,7 @@ __all__ = [
     "MaintenanceOps",
     "ModelOps",
     "Operation",
+    "OptimizationOps",
     "Progress",
     "ReviewOps",
     "StagingOps",

@@ -620,6 +620,17 @@ class PanelsMixin:
         )
         row.addWidget(self.proposal_button)
         self.buttons.append(self.proposal_button)
+        # 优化建议: the agent's advice about the tool itself. It is its own queue (its own review
+        # dialog, with a lifecycle from 待确认 to 已实现) rather than another kind in 待审核变更,
+        # because the verdicts and the detail it needs (evidence, expected effect) differ.
+        self.optimization_button = QPushButton("优化建议")
+        self.optimization_button.clicked.connect(self.open_optimization_suggestions)
+        self.optimization_button.setToolTip(
+            "打开优化建议：智能体读 GET /v1/implementation 后，用 POST /v1/suggestions 提的改进建议都先放在这里。\n"
+            "接受才写入，拒绝不写且不会再被提议；落实后可以标记为已实现。"
+        )
+        row.addWidget(self.optimization_button)
+        self.buttons.append(self.optimization_button)
         # 知识树: a menu, not a cycle button. Five shapes cannot be walked by clicking and reading
         # the label each time, and the menu lets the two library-wide views sit in their own group -
         # which is the distinction that was missing.

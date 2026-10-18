@@ -30,6 +30,10 @@ def main() -> int:
         return 1
 
     run([sys.executable, "-m", "pytest", str(TESTS)])
+    # The parallel default deselects the serial-marked tests by marker expression, so a second lane
+    # is required or the worker/IPC path (the most fragile part of the architecture) would never run
+    # in CI. The marker is visible with `--collect-only -m serial`.
+    run([sys.executable, "-m", "pytest", str(TESTS), "-n0", "-m", "serial"])
     return 0
 
 

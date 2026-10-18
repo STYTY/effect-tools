@@ -22,6 +22,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from knowledge_base.client import BackendClient  # noqa: E402
 
+#: This module spawns a real worker process and pumps a Qt event loop for every reply. With
+#: ``--dist loadfile`` and 16 workers it occasionally missed a 60 s IPC deadline on ``stats``
+#: right after an import (observed once in the parallel full runs; the worker had reported ready).
+#: Nothing here is wrong serially, so it is quarantined rather than weakened: the default parallel
+#: run deselects it by the ``-m "not serial"`` addopts entry, and the serial lane
+#: ``pytest tests -n0 -m serial`` runs all seven tests. ``pytest --collect-only -m serial`` lists
+#: them, so the exclusion is visible rather than a hidden skip.
+pytestmark = pytest.mark.serial
+
 DOC = """---
 title: 分栏测试
 tags: [split]

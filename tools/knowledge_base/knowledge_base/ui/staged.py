@@ -64,6 +64,8 @@ KIND_LABELS = {
     "summary": "摘要",
     "new_label": "新分类",
     "content": "正文补充",
+    # v10: a suggestion about the tool itself; it has no document, so it is grouped under 知识库.
+    "suggestion": "优化建议",
 }
 STATE_LABELS = {
     "pending": "待确认",
@@ -480,6 +482,14 @@ class StagedReviewMixin:
             row.setToolTip(0, f"{value}\n原：{entry['before']}")
         elif kind == "new_label":
             row.setToolTip(0, f"新分类：{value}")
+        elif kind == "suggestion":
+            payload = entry.get("payload") or {}
+            parts = [f"优化建议：{value}"]
+            for label, key in (("说明", "detail"), ("依据", "evidence"), ("预期", "expected_effect")):
+                text = str(payload.get(key) or "").strip()
+                if text:
+                    parts.append(f"{label}：{text}")
+            row.setToolTip(0, "\n".join(parts))
         else:
             row.setToolTip(0, str(value))
         # 出处: clicking this opens the document at that chunk *without closing the review*: the
@@ -507,6 +517,8 @@ class StagedReviewMixin:
             return f"实体 {value}" if value else "实体"
         if kind in ("label", "new_label"):
             return f"分类 {value}" if value else "分类"
+        if kind == "suggestion":
+            return f"优化建议 {value}" if value else "优化建议"
         return value
 
     def _staged_source_chip(self, entry: dict):

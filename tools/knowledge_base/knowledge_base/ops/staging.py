@@ -17,6 +17,7 @@ index - the same work the proposals dialog does on the worker's heavy thread.
 
 from __future__ import annotations
 
+import json
 import threading
 
 from knowledge_base import proposals
@@ -32,6 +33,9 @@ KIND_LABELS: tuple[tuple[str, str], ...] = (
     ("summary", "摘要"),
     ("new_label", "新分类"),
     ("content", "正文补充"),
+    # v10: a suggestion about improving the knowledge base. It has no document (``doc_id = 0``);
+    # accepting one writes the ``optimization_suggestions`` row the 优化建议 dialog lists.
+    ("suggestion", "优化建议"),
 )
 
 #: Fields whose value is a facet: accepting writes a ``chunk_facets`` row.
@@ -61,12 +65,25 @@ class StagingOps:
         # is NOT that signal by itself: for a ``new_label`` item it holds the agent's *reason*,
         # which becomes the category description - a brand-new category is still a "+".
         marker = "~" if (kind == "content" or (before and kind != "new_label")) else "+"
+        raw_payload = str(row.get("payload") or "")
+        payload: dict = {}
+        if raw_payload:
+            try:
+                parsed = json.loads(raw_payload)
+            except (TypeError, ValueError):
+                parsed = {}
+            if isinstance(parsed, dict):
+                payload = parsed
         return {
             "id": int(row["id"]),
             "batch_id": int(row["batch_id"]),
             "task_id": str(row.get("task_id") or ""),
             "document_id": int(row["doc_id"]),
-            "document_title": row.get("document_title") or row.get("rel_path") or "",
+            # A suggestion has no document: it is about the knowledge base itself (``doc_id = 0``),
+            # so the group header says 知识库 instead of an empty title.
+            "document_title": row.get("document_title")
+            or row.get("rel_path")
+            or ("知识库" if kind == "suggestion" else ""),
             "rel_path": row.get("rel_path") or "",
             "chunk_id": int(row.get("chunk_id") or 0),
             "heading_path": str(row.get("heading_path") or ""),
@@ -79,6 +96,9 @@ class StagingOps:
             # The agent's supporting sentence, when it gave one. Acceptance falls back to the
             # surrounding line of the chunk; an empty value here means "derive it, or record NULL".
             "quoted": str(row.get("quoted") or ""),
+            # Kind-specific fields (a suggestion's detail/evidence/severity/expected_effect). The
+            # request body is gone by acceptance, which is why this is stored at staging time.
+            "payload": payload,
             "state": state,
             "state_label": STATE_LABELS.get(state, state),
             "marker": marker,
@@ -216,6 +236,25 @@ class StagingOps:
                 self.db.set_description(collection_id, item["before"])
             self.db.assign_documents(collection_id, [document_id])
             return ("accepted", "新建分类" if created else "归入已有分类")
+        if kind == "suggestion":
+            # v10: a suggestion about the knowledge base. Acceptance writes the live row the
+            # 优化建议 dialog lists; nothing else in the library changes. ``payload`` was stored as
+            # JSON at staging time because the request body is gone by now.
+            data = item.get("payload") or {}
+            if not isinstance(data, dict):
+                data = {}
+            severity = str(data.get("severity") or "medium").strip().lower()
+            if severity not in ("low", "medium", "high"):
+                severity = "medium"
+            self.db.add_optimization_suggestion(
+                area=item["dimension"],
+                title=item["value"],
+                detail=str(data.get("detail") or ""),
+                evidence=str(data.get("evidence") or ""),
+                severity=severity,
+                source="agent",
+            )
+            return "accepted", ""
         if kind == "content":
             try:
                 proposal_id = int(item["value"])

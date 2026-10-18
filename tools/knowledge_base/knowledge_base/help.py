@@ -400,24 +400,100 @@ Authorization: Bearer <token>
 - 轮换：先建新令牌交给智能体，确认能用后再吊销旧的，不要反过来
 - 记不清是哪一份令牌：表格里只显示前缀（前 8 个字符），足够分辨，但无法还原明文
 
-### 5. 只读接口
+### 5. 端点总表
 
-| 接口 | 返回 |
-|---|---|
-| `GET /v1/whoami` | 令牌权限、版本、库的计数 |
-| `GET /v1/contract` | 自描述：鉴权方式、端点清单、写入格式和 `agent_brief`（加 `?format=markdown` 返回 Markdown） |
-| `GET /v1/taxonomy` | 分类树，含说明、种子数和文档数 |
-| `GET /v1/vocabulary` | 「智能梳理」抽出的维度与取值 |
-| `GET /v1/documents` | 文档列表（分页） |
-| `GET /v1/documents/{id}` | 单篇文档详情 |
-| `GET /v1/documents/{id}/related` | 相关文档 |
-| `GET /v1/search?q=&mode=` | 检索结果，`mode` 取 `hybrid` / `fts` / `vector`，带 `chunk_id` 与摘要 |
-| `GET /v1/facets?dimension=` | 某个维度的取值与文档数 |
+完整清单（14 个路由）。`作用域` 是令牌至少要有的 scope；`可用性` 为 **501** 的接口本版本还没开放，
+调用会返回 `501 not_implemented`，重试无用。
+
+| 方法 | 路径 | 作用域 | 可用性 | 用途 |
+|---|---|---|---|---|
+| `GET` | `/v1/contract` | read | 可用（live） | 自描述：鉴权、端点清单、请求体、错误码与 `agent_brief` |
+| `GET` | `/v1/implementation` | read | 可用（live） | 本检出的实现报告：能力、实测数字、已知限制、做不到的事 |
+| `GET` | `/v1/whoami` | read | 可用（live） | 令牌范围、版本、库的计数 |
+| `GET` | `/v1/taxonomy` | read | 可用（live） | 分类树，含说明、种子数和文档数 |
+| `GET` | `/v1/vocabulary` | read | 可用（live） | 已有标签，以及 keyword / entity / label 等维度的取值 |
+| `GET` | `/v1/documents` | read | 可用（live） | 文档分页列表（`query` / `since` / `limit`） |
+| `GET` | `/v1/search?q=&mode=` | read | 可用（live） | 检索结果，`mode` 取 `hybrid` / `fts` / `vector`，带 `chunk_id` 与摘录 |
+| `GET` | `/v1/facets?dimension=` | read | 可用（live） | 某个维度的取值与文档数 |
+| `GET` | `/v1/suggestions?status=` | read | 可用（live） | 优化建议列表：`pending` / `accepted` / `rejected` / `implemented` |
+| `POST` | `/v1/suggestions` | annotate | 可用（live） | 提交一条优化建议；只进暂存区，不写库 |
+| `POST` | `/v1/annotations` | annotate | 501 | 提交批注（本版本未开放） |
+| `GET` | `/v1/documents/{id}` | read | 可用（live） | 单篇文档详情与 facets |
+| `GET` | `/v1/documents/{id}/related` | read | 可用（live） | 相关文档（标题检索的近似，不是关系索引） |
+| `POST` | `/v1/documents/{id}/annotations` | annotate | 501 | 给单篇文档提交批注（本版本未开放） |
+
+### 快速上手（最小调用顺序）
+
+```
+1. GET  /v1/contract       先读契约；端点、鉴权或写入格式不确定时以它为准
+2. GET  /v1/whoami         确认令牌 scope 与库规模
+3. GET  /v1/documents      拿文档 id（可加 query / since / limit）
+4. POST /v1/annotations    提交批注 —— 本版本返回 501，暂时跳过
+5. POST /v1/suggestions    提交一条优化建议（scope=annotate，先进暂存区）
+```
+
+`GET /v1/implementation` 是第 0 步的补充：想知道这个工具现在能做什么、实测数字、已知限制，
+以及建议该往哪儿提，先读它。
 
 ### 6. 写入走审阅：先暂存，不直接改库
 
-这一阶段写入接口还没开放：`POST /v1/annotations` 返回 **501**。**任何权限的令牌都不能直接改正文**——
+这一阶段批注写入还没开放：`POST /v1/annotations` 返回 **501**。**任何权限的令牌都不能直接改正文**——
 `content` 能做的也只是「提案」，最终仍要你在「待审核变更」里逐条接受。
+
+`POST /v1/suggestions` 是**可用**的，但它同样只把建议放进暂存区（`staged_changes`，kind=`suggestion`）：
+在「优化建议」里接受后才写入 `optimization_suggestions`，拒绝则不写任何一行，并记住这条建议，
+下次不会再提。用 curl 提交一条：
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $KB_API_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+        "area": "retrieval",
+        "title": "为相关文档建一个真正的相似度索引",
+        "detail": "现在 related 只是标题检索",
+        "evidence": "related 的回复里 method=search_title",
+        "severity": "medium",
+        "expected_effect": "相关文档不再依赖标题用词"
+      }' \\
+  "$KB_API_URL/v1/suggestions"
+```
+
+同样的两件事用 Python 标准库（读实现报告 + 提交建议）：
+
+```python
+import json
+import os
+import urllib.request
+
+base = os.environ["KB_API_URL"]
+headers = {
+    "Authorization": f"Bearer {os.environ['KB_API_TOKEN']}",
+    "Content-Type": "application/json",
+}
+
+with urllib.request.urlopen(
+    urllib.request.Request(f"{base}/v1/implementation", headers=headers), timeout=30
+) as response:
+    report = json.load(response)
+print(report["schema_version"], [item["id"] for item in report["known_limitations"]])
+
+payload = {
+    "area": "retrieval",
+    "title": "为相关文档建一个真正的相似度索引",
+    "detail": "现在 /v1/documents/{id}/related 只是标题检索",
+    "evidence": "related 的回复里 method=search_title",
+    "severity": "medium",
+    "expected_effect": "相关文档不再依赖标题用词",
+}
+request = urllib.request.Request(
+    f"{base}/v1/suggestions",
+    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+    headers=headers,
+    method="POST",
+)
+with urllib.request.urlopen(request, timeout=30) as response:
+    print(json.load(response)["result"])  # staged
+```
 
 ```text
 待审核变更 (2)
@@ -427,8 +503,9 @@ Authorization: Bearer <token>
 接受一条才写一条；不勾选就不会改库。
 ```
 
-智能体让程序收下的东西（章节主题、分类建议、变更提案、新分类）**全部先暂存**，
+智能体让程序收下的东西（章节主题、分类建议、变更提案、新分类、优化建议）**全部先暂存**，
 在「待审核变更」里一条一条接受后才真正写入；拒绝的条目会被记住，不会反复出现。
+优化建议另有一个按状态查看的「优化建议 (N)」窗口，可以逐条接受 / 拒绝 / 标记已实现。
 
 ### 7. 不能发 HTTP 的智能体：还是文件收件箱
 
@@ -558,6 +635,7 @@ Authorization: Bearer <token>
 | **归档建议** | 系统给出的一条"这篇文档更像哪个分类"的候选，带 0–1 的分数。**只是建议**，你在「归档建议 (N)」里接受之后才会真正归类。 |
 | **置信度不足** | 最高分与第二名太接近，猜一个只会是错的，所以程序明说「置信度不足，未给出建议」，而不是硬给一个分类。 |
 | **变更提案** | 已经「已检阅」的内容被源文件或智能体改动时，不直接覆盖，而是排进「变更提案 (N)」等你逐条对照、接受或拒绝。 |
+| **优化建议** | 智能体对**工具本身**的改进建议（读 `/v1/implementation` 后提交）。同样先进暂存区，在「优化建议 (N)」里接受才记录，落实后可以标记为已实现。 |
 | **锁定 / 已检阅** | 预览区点「锁定检阅」把当前文本块标记为已批准，并记下它的内容哈希。之后增量同步不会静默覆盖它，改动会变成变更提案。 |
 | **任务包 / 吸收** | 设置里「导出任务包」或文档预览的「AI 整理」把待处理文档写成一批目录交给智能体；智能体把结果放进 `out\\result.json` 后，在「智能体队列」里点「吸收结果」收进库里。 |
 | **融合检索** | 同时跑全文（FTS5）与语义（向量）两路检索，再按 RRF 融合排名——精确词和"换了说法"都能命中。 |

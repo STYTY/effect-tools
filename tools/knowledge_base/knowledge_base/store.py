@@ -27,7 +27,7 @@ from typing import Iterable, Sequence
 
 from knowledge_base.textutil import to_grams
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 #: The starter vocabulary for :data:`facet_terms`: ``(canonical, aliases, language)``.
 #:
@@ -68,6 +68,45 @@ SEED_DESCRIPTION = "description"
 #: because they answer different questions ("is the storage layout current?" vs "was this text
 #: extracted by the current rules?").
 ENGINE_VERSION = "2024.11-extract-1"
+
+#: ``staged_changes`` as v10 defines it.  Kept as its own constant because the v9 -> v10 migration
+#: has to *rebuild* the table (SQLite cannot drop the ``documents`` foreign key in place), and a
+#: rebuild that used a second copy of the DDL would drift from the schema a fresh database gets.
+#:
+#: Two differences from v9:
+#:
+#: * ``doc_id`` no longer references ``documents``.  A suggestion is about the knowledge base, not
+#:   about one document, so ``doc_id = 0`` is a legal "no document" value; the foreign key made
+#:   that insert impossible, and deleting a document is already reported as ``stale`` by the
+#:   accept path rather than silently discarding a review decision.
+#: * ``payload`` carries kind-specific fields as JSON.  ``value``/``before``/``quoted`` are shaped
+#:   for facets and citations (short, one line each); a suggestion has four prose fields plus a
+#:   severity, so it gets its own slot instead of abusing those three.
+_STAGED_CHANGES_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS staged_changes(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_id INTEGER NOT NULL REFERENCES staged_batches(id) ON DELETE CASCADE,
+  doc_id INTEGER NOT NULL DEFAULT 0,
+  chunk_id INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL,
+  dimension TEXT NOT NULL DEFAULT '',
+  value TEXT NOT NULL,
+  score REAL NOT NULL DEFAULT 1.0,
+  before TEXT NOT NULL DEFAULT '',
+  quoted TEXT,
+  -- v10: JSON for kinds whose fields do not fit the facet columns (currently ``suggestion``).
+  payload TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'pending',
+  fingerprint TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(batch_id, doc_id, chunk_id, kind, dimension, value)
+);
+"""
+
+_STAGED_CHANGES_INDEX_DDL = """
+CREATE INDEX IF NOT EXISTS idx_staged_changes_state ON staged_changes(state, kind);
+CREATE INDEX IF NOT EXISTS idx_staged_changes_doc ON staged_changes(doc_id);
+"""
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(
@@ -271,26 +310,7 @@ CREATE TABLE IF NOT EXISTS staged_batches(
   status TEXT NOT NULL DEFAULT 'pending'
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_staged_batches_task ON staged_batches(task_id);
-CREATE TABLE IF NOT EXISTS staged_changes(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  batch_id INTEGER NOT NULL REFERENCES staged_batches(id) ON DELETE CASCADE,
-  doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-  chunk_id INTEGER NOT NULL DEFAULT 0,
-  kind TEXT NOT NULL,
-  dimension TEXT NOT NULL DEFAULT '',
-  value TEXT NOT NULL,
-  score REAL NOT NULL DEFAULT 1.0,
-  before TEXT NOT NULL DEFAULT '',
-  -- v9: the supporting sentence the agent offered for this item, if it offered one. NULL means
-  -- "none"; acceptance then derives the surrounding line from the chunk instead of inventing it.
-  quoted TEXT,
-  state TEXT NOT NULL DEFAULT 'pending',
-  fingerprint TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  UNIQUE(batch_id, doc_id, chunk_id, kind, dimension, value)
-);
-CREATE INDEX IF NOT EXISTS idx_staged_changes_state ON staged_changes(state, kind);
-CREATE INDEX IF NOT EXISTS idx_staged_changes_doc ON staged_changes(doc_id);
+""" + _STAGED_CHANGES_TABLE_DDL + _STAGED_CHANGES_INDEX_DDL + """
 CREATE TABLE IF NOT EXISTS staged_rejections(
   fingerprint TEXT PRIMARY KEY,
   reason TEXT NOT NULL DEFAULT '',
@@ -358,6 +378,29 @@ CREATE TABLE IF NOT EXISTS facet_citations(
   UNIQUE(facet_id)
 );
 CREATE INDEX IF NOT EXISTS idx_facet_citations_doc ON facet_citations(doc_id);
+
+-- v10: the accepted half of the agent's optimisation suggestions.
+--
+-- The suggestion itself is staged (``staged_changes.kind = 'suggestion'``) and reviewed like every
+-- other agent-produced item.  Only *acceptance* writes a row here; rejection writes nothing and is
+-- remembered by the staging fingerprint in ``staged_rejections``, so the same suggestion is not
+-- proposed again.  ``status`` is ``accepted`` at insert time and ``implemented`` after the user
+-- marks it done; a rejected suggestion has no row at all, which is what keeps "rejected" and
+-- "accepted" distinguishable without a second review surface.
+CREATE TABLE IF NOT EXISTS optimization_suggestions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  area TEXT NOT NULL,
+  title TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  evidence TEXT NOT NULL DEFAULT '',
+  severity TEXT NOT NULL DEFAULT 'medium',
+  status TEXT NOT NULL DEFAULT 'accepted',
+  source TEXT NOT NULL DEFAULT 'agent',
+  created_at TEXT NOT NULL,
+  reviewed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_optimization_suggestions_status
+  ON optimization_suggestions(status, id);
 """
 
 
@@ -630,6 +673,8 @@ class Database:
                 self._migrate_api_v8_locked()
             if stored < 9:
                 self._migrate_facet_terms_v9_locked()
+            if stored < 10:
+                self._migrate_optimization_v10_locked()
             self._conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -795,6 +840,50 @@ class Database:
                 ),
             )
         self._facet_term_cache = None
+
+    def _migrate_optimization_v10_locked(self) -> None:
+        """v9 -> v10: let the staging area hold a suggestion, and add its accepted table.
+
+        Why the rebuild: v9's ``staged_changes.doc_id`` declared
+        ``REFERENCES documents(id) ON DELETE CASCADE``, so a suggestion - which is about the
+        knowledge base, not about one document - could not be staged at all (``doc_id = 0`` fails
+        the foreign key, and an empty library has no document to point at). SQLite cannot drop a
+        foreign key with ``ALTER TABLE``, so the table is rebuilt: rename, recreate from
+        :data:`_STAGED_CHANGES_TABLE_DDL`, copy every row, drop the old copy, recreate the indexes.
+
+        What is preserved: every staged row, its state, its fingerprint, its quote and its
+        ``already_present``/``stale`` decision. What changes: ``doc_id`` no longer cascades (an
+        accepted item whose document vanished is reported ``stale`` by the accept path already),
+        and ``payload`` exists for kinds whose fields do not fit the facet columns.
+
+        Idempotent and interrupted-safe: the rebuild is driven by ``PRAGMA table_info`` rather
+        than by the version alone, so a run that already rebuilt the table (or a fresh database
+        that never had the old one) skips it. The new tables are created by :data:`_SCHEMA` before
+        this method runs, so they only need a cheap read to prove they are usable.
+        """
+        columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(staged_changes)").fetchall()
+        }
+        if "payload" not in columns:
+            # ``quoted`` arrived in v9; a hand-edited or half-migrated database may lack it, so the
+            # copy selects NULL instead of failing on a missing column.
+            quoted = "quoted" if "quoted" in columns else "NULL"
+            self._conn.execute("ALTER TABLE staged_changes RENAME TO staged_changes_v9")
+            self._conn.executescript(_STAGED_CHANGES_TABLE_DDL)
+            self._conn.execute(
+                f"""
+                INSERT INTO staged_changes
+                    (id, batch_id, doc_id, chunk_id, kind, dimension, value, score, before,
+                     quoted, payload, state, fingerprint, created_at)
+                SELECT id, batch_id, doc_id, chunk_id, kind, dimension, value, score, before,
+                       {quoted}, '', state, fingerprint, created_at
+                  FROM staged_changes_v9
+                """
+            )
+            self._conn.execute("DROP TABLE staged_changes_v9")
+            self._conn.executescript(_STAGED_CHANGES_INDEX_DDL)
+        self._conn.execute("SELECT COUNT(*) FROM optimization_suggestions").fetchone()
 
     # ------------------------------------------------------- facet vocabulary
 
@@ -2326,6 +2415,7 @@ class Database:
         before: str = "",
         already_present: bool = False,
         quoted: object = None,
+        payload: object = None,
     ) -> str:
         """Stage one atomic change. Returns ``staged`` / ``already_present`` / ``remembered``.
 
@@ -2337,27 +2427,38 @@ class Database:
           already said no to exactly this change and must not be asked again.
         * the dimension is resolved through :meth:`resolve_facet_dimension` **before** the
           fingerprint is computed, so a remembered refusal of ``版本`` also covers ``version``.
-          Only facets are vocabulary-controlled; ``content`` and ``new_label`` carry pseudo
-          dimensions (a proposal id, the literal ``category``) and are left alone.
+          Only facets are vocabulary-controlled; ``content``, ``new_label`` and ``suggestion``
+          carry their own dimension (a proposal id, the literal ``category``, an area name) and are
+          left alone - registering ``retrieval`` as a facet dimension would be a fabricated fact.
         * ``quoted`` is the supporting sentence, when the payload offered one. It is stored now
           because the payload is gone by acceptance; a missing quote stays NULL and is derived
           from the chunk then.
+        * ``payload`` is a JSON-able dict for a kind whose fields do not fit the three facet text
+          columns (a suggestion has detail/evidence/severity/expected_effect). It is stored as
+          JSON at staging time because the request body is gone by acceptance; an empty value
+          means "this kind needs no extra fields".
         """
         resolved = str(dimension)
-        if str(kind) not in ("content", "new_label"):
+        if str(kind) not in ("content", "new_label", "suggestion"):
             resolved = self.resolve_facet_dimension(resolved)
         fingerprint = self.staged_fingerprint(doc_id, chunk_id, kind, resolved, value)
         if self.rejection_remembered(fingerprint):
             return "remembered"
         state = "already_present" if already_present else "pending"
         stored_quote = clean_quote(quoted)
+        if payload in (None, ""):
+            stored_payload = ""
+        elif isinstance(payload, str):
+            stored_payload = payload
+        else:
+            stored_payload = json.dumps(payload, ensure_ascii=False)
         with self._lock:
             self._conn.execute(
                 """
                 INSERT OR IGNORE INTO staged_changes
                     (batch_id, doc_id, chunk_id, kind, dimension, value, score, before, quoted,
-                     state, fingerprint, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     payload, state, fingerprint, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     int(batch_id),
@@ -2369,6 +2470,7 @@ class Database:
                     float(score),
                     str(before),
                     stored_quote,
+                    stored_payload,
                     state,
                     fingerprint,
                     utc_now(),
@@ -2380,7 +2482,12 @@ class Database:
     def staged_items(
         self, *, batch_id: int | None = None, states: Sequence[str] | None = None
     ) -> list[sqlite3.Row]:
-        """Staged changes joined with their document/chunk context, for the review surface."""
+        """Staged changes joined with their document/chunk context, for the review surface.
+
+        ``documents`` is a **left** join since v10: a suggestion is staged with ``doc_id = 0``
+        because it is about the knowledge base, not about one document. ``task_id`` without a
+        batch is a bug rather than a state, so that join stays inner.
+        """
         wanted = [str(item) for item in (states or []) if str(item)]
         clauses = []
         params: list[object] = []
@@ -2394,16 +2501,16 @@ class Database:
         return self.query(
             f"""
             SELECT c.id, c.batch_id, c.doc_id, c.chunk_id, c.kind, c.dimension, c.value,
-                   c.score, c.before, c.quoted, c.state, c.fingerprint, c.created_at,
+                   c.score, c.before, c.quoted, c.payload, c.state, c.fingerprint, c.created_at,
                    d.title AS document_title, d.rel_path,
                    ch.heading_path AS heading_path, ch.ordinal AS ordinal,
                    b.task_id AS task_id
               FROM staged_changes c
-              JOIN documents d ON d.id = c.doc_id
+              LEFT JOIN documents d ON d.id = c.doc_id
               JOIN staged_batches b ON b.id = c.batch_id
               LEFT JOIN chunks ch ON ch.id = c.chunk_id
              {where}
-             ORDER BY d.title, c.doc_id, c.kind, c.dimension, c.value, c.id
+             ORDER BY COALESCE(d.title, ''), c.doc_id, c.kind, c.dimension, c.value, c.id
             """,
             tuple(params),
         )
@@ -2443,6 +2550,96 @@ class Database:
                     "UPDATE staged_batches SET status = 'reviewed' WHERE id = ?", (int(batch_id),)
                 )
                 self._conn.commit()
+
+    # ------------------------------------------------ optimisation suggestions (v10)
+
+    def add_optimization_suggestion(
+        self,
+        *,
+        area: str,
+        title: str,
+        detail: str = "",
+        evidence: str = "",
+        severity: str = "medium",
+        source: str = "agent",
+    ) -> int:
+        """Write one **accepted** suggestion and return its id.
+
+        Only the accept path calls this. Rejection writes no row at all - it is remembered by the
+        staging fingerprint - so a row here always means "the user accepted this suggestion".
+        ``created_at`` is the acceptance time on purpose: before acceptance the item is a staged
+        proposal, not a suggestion of record.
+        """
+        stamp = utc_now()
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO optimization_suggestions
+                    (area, title, detail, evidence, severity, status, source, created_at, reviewed_at)
+                VALUES (?, ?, ?, ?, ?, 'accepted', ?, ?, ?)
+                """,
+                (
+                    str(area),
+                    str(title),
+                    str(detail or ""),
+                    str(evidence or ""),
+                    str(severity or "medium"),
+                    str(source or "agent"),
+                    stamp,
+                    stamp,
+                ),
+            )
+            self._conn.commit()
+        return int(cursor.lastrowid)
+
+    def optimization_suggestions(
+        self, *, status: str | None = None, limit: int = 500
+    ) -> list[sqlite3.Row]:
+        """Accepted/implemented suggestions, newest first; ``status=None`` means every status."""
+        clauses = []
+        params: list[object] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(str(status))
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        return self.query(
+            f"""
+            SELECT id, area, title, detail, evidence, severity, status, source,
+                   created_at, reviewed_at
+              FROM optimization_suggestions
+             {where}
+             ORDER BY id DESC
+             LIMIT ?
+            """,
+            (*params, int(max(1, limit))),
+        )
+
+    def optimization_suggestion_counts(self) -> dict[str, int]:
+        """``{accepted, implemented}`` from the live table (rejected/pending live in staging)."""
+        counts = {"accepted": 0, "implemented": 0}
+        for row in self.query(
+            "SELECT status, COUNT(*) AS total FROM optimization_suggestions GROUP BY status"
+        ):
+            counts[str(row["status"])] = int(row["total"])
+        return counts
+
+    def optimization_suggestion(self, suggestion_id: int) -> sqlite3.Row | None:
+        rows = self.query(
+            "SELECT id, area, title, detail, evidence, severity, status, source, "
+            "created_at, reviewed_at FROM optimization_suggestions WHERE id = ?",
+            (int(suggestion_id),),
+        )
+        return rows[0] if rows else None
+
+    def set_optimization_status(self, suggestion_id: int, status: str) -> int:
+        """Move one accepted suggestion to ``implemented`` (or back). Returns rows changed."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE optimization_suggestions SET status = ? WHERE id = ?",
+                (str(status), int(suggestion_id)),
+            )
+            self._conn.commit()
+        return int(cursor.rowcount or 0)
 
     # classifier heads ------------------------------------------------------
 
