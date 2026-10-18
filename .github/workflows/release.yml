@@ -203,13 +203,17 @@ jobs:
       # to get them.
       - name: Upload installers as workflow artifacts
         uses: actions/upload-artifact@v4
+        # Artifacts are a convenience copy; the release assets are the deliverable. The account's
+        # storage quota has been exhausted once ('Artifact storage quota has been hit'), which
+        # failed the job after both installers were built and skipped the release upload.
+        continue-on-error: true
         with:
           name: effect-tools-installers
           path: |
             installer/output/effect-tools-setup.exe
             installer/output/effect-tools-setup-with-model.exe
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
 
       - name: Summarise what was produced
         shell: pwsh
