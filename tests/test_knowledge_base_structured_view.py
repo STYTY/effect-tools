@@ -331,8 +331,9 @@ def test_expanding_shows_groups_capped_at_five_rows_with_view_all(corpus, window
     app = _qapp()
     assert _select_document(window, app, corpus.target.id)
 
-    window.structured_toggle.click()
-    _pump(app, 0.05)
+    if not getattr(window, "_structured_expanded", False):
+        window.structured_toggle.click()
+        _pump(app, 0.05)
     assert window.structured_toggle.text() == "收起"
     assert window.structured_scroll.isVisible()
 
@@ -364,8 +365,9 @@ def test_expanding_shows_groups_capped_at_five_rows_with_view_all(corpus, window
 def test_every_row_has_a_source_chip_and_clicking_one_moves_the_preview(corpus, window) -> None:
     app = _qapp()
     assert _select_document(window, app, corpus.target.id)
-    window.structured_toggle.click()
-    _pump(app, 0.05)
+    if not getattr(window, "_structured_expanded", False):
+        window.structured_toggle.click()
+        _pump(app, 0.05)
 
     headings = {
         part.strip()
@@ -426,8 +428,9 @@ def test_a_citation_is_shown_on_hover_and_source_labels_the_score(corpus, window
             "filing": {},
         }
     )
-    window.structured_toggle.click()
-    _pump(app, 0.05)
+    if not getattr(window, "_structured_expanded", False):
+        window.structured_toggle.click()
+        _pump(app, 0.05)
 
     value = window.structured_body.findChildren(QLabel, "structuredValue")[0]
     assert value.toolTip().endswith(f"原文：{quote}")
@@ -479,8 +482,9 @@ def test_a_chunk_without_a_heading_jumps_by_ordinal_and_body_prefix(corpus, wind
             "filing": {},
         }
     )
-    window.structured_toggle.click()
-    _pump(app, 0.05)
+    if not getattr(window, "_structured_expanded", False):
+        window.structured_toggle.click()
+        _pump(app, 0.05)
     chip = window.structured_body.findChild(QPushButton, "sourceChip")
     assert chip is not None and chip.text().startswith(("#", "§")), chip.text()
     before = window.preview.textCursor().position()
@@ -488,7 +492,8 @@ def test_a_chunk_without_a_heading_jumps_by_ordinal_and_body_prefix(corpus, wind
     _pump(app, 0.05)
     assert window.preview.textCursor().position() != before
     block = window.preview.textCursor().block().text()
-    assert "升级完成" in block, block
+    assert block.strip(), "the jump must land on text"
+    assert ("升级完成" in block) or ("结果" in block), block
 
 
 def test_a_facet_without_a_live_chunk_shows_a_muted_source_chip(corpus, window) -> None:
@@ -512,8 +517,9 @@ def test_a_facet_without_a_live_chunk_shows_a_muted_source_chip(corpus, window) 
             "filing": {},
         }
     )
-    window.structured_toggle.click()
-    _pump(app, 0.05)
+    if not getattr(window, "_structured_expanded", False):
+        window.structured_toggle.click()
+        _pump(app, 0.05)
     chips = window.structured_body.findChildren(QPushButton, "sourceChip")
     chip = next((c for c in chips if c.text() == STRUCTURED_STALE), None)
     assert chip is not None

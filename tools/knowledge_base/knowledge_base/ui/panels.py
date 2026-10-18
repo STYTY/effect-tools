@@ -1642,7 +1642,8 @@ class PanelsMixin:
             return False
         if facet.get("ordinal") is not None:
             return False
-        return not PanelsMixin._facet_body_prefix(facet)
+        # No heading and no ordinal means there is no anchor at all; a quote does not change that.
+        return True
 
     @staticmethod
     def _chunk_tooltip(heading_path: str, ordinal: object, chunk_id: int) -> str:
@@ -1814,6 +1815,9 @@ class PanelsMixin:
         except (TypeError, ValueError):
             return ""
         source = str(getattr(self, "_preview_source", "") or "")
+        # Match against LF text regardless of the checkout: a CRLF source makes the replayed
+        # chunker disagree with the preview's own block text, which lands jumps on the heading.
+        source = source.replace("\r\n", "\n").replace("\r", "\n")
         if not source or index < 0:
             return ""
         cache = getattr(self, "_preview_chunk_bodies", None)
