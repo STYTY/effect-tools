@@ -22,7 +22,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
-from typing import Iterable, Sequence
+from typing import Callable, Iterable, Sequence
 
 # --------------------------------------------------------------------- dimensions
 
@@ -165,6 +165,25 @@ class Facet:
 
     def as_row(self) -> tuple[str, str, float, str, int, int]:
         return (self.dimension, self.value, self.score, self.source, self.span_start, self.span_end)
+
+
+def canonical_facet_rows(
+    rows: Iterable[Sequence[object]], resolve: Callable[[str], str]
+) -> list[tuple[object, ...]]:
+    """Apply the dimension vocabulary to store-shaped facet rows.
+
+    This is the normalisation hook the analysis pipeline calls before writing: it rewrites only
+    ``row[0]`` (the dimension) through ``resolve`` and leaves value, score, source and spans
+    untouched. Doing it here - rather than inside the extractor - keeps the rules pure and makes
+    the mapping a property of where the data is stored, which is also where an agent's dimension
+    spelling is normalised. An entirely empty row is skipped exactly as it was before.
+    """
+    canonical: list[tuple[object, ...]] = []
+    for row in rows:
+        if not row:
+            continue
+        canonical.append((str(resolve(str(row[0]))), *tuple(row)[1:]))
+    return canonical
 
 
 def _clean_value(raw: str) -> str:

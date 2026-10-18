@@ -76,6 +76,9 @@ class StagingOps:
             "value": str(row.get("value") or ""),
             "score": float(row.get("score") or 0.0),
             "before": str(row.get("before") or ""),
+            # The agent's supporting sentence, when it gave one. Acceptance falls back to the
+            # surrounding line of the chunk; an empty value here means "derive it, or record NULL".
+            "quoted": str(row.get("quoted") or ""),
             "state": state,
             "state_label": STATE_LABELS.get(state, state),
             "marker": marker,
@@ -172,7 +175,7 @@ class StagingOps:
                 if not chunks:
                     return "stale", "文档已没有文本块"
                 chunk_id = int(chunks[0].id)
-            written = self.db.add_facet_if_missing(
+            written, facet_id = self.db.add_facet(
                 chunk_id=chunk_id,
                 doc_id=document_id,
                 dimension=item["dimension"],
@@ -180,6 +183,17 @@ class StagingOps:
                 score=float(item["score"]),
                 source="agent",
             )
+            if written and facet_id is not None:
+                # Accepted facts carry their evidence: the agent's own sentence when the payload
+                # had one, otherwise the surrounding line from the chunk. If neither exists the
+                # citation row is written with NULL - never a fabricated sentence.
+                self.db.add_facet_citation(
+                    facet_id=facet_id,
+                    doc_id=document_id,
+                    chunk_id=chunk_id,
+                    value=item["value"],
+                    quoted=item.get("quoted") or None,
+                )
             return ("accepted", "") if written else ("already", "已存在")
         if kind == "new_label":
             name = str(item["value"]).strip()

@@ -394,6 +394,53 @@ def test_every_row_has_a_source_chip_and_clicking_one_moves_the_preview(corpus, 
     assert "结果" in window.preview.textCursor().block().text()
 
 
+def test_a_citation_is_shown_on_hover_and_source_labels_the_score(corpus, window) -> None:
+    """v9: the reply carries source and the supporting sentence; the row shows both.
+
+    ``source`` is what the view needed to stop printing a bare number; the quote is exposed on
+    hover (the row itself stays one compact line). Both are asserted from a rendered reply rather
+    than from the payload, because the rendering is the part that was missing.
+    """
+    from knowledge_base.ui.panels import PanelsMixin
+
+    app = _qapp()
+    assert _select_document(window, app, corpus.target.id)
+    quote = "若升级后 30 分钟内出现路由震荡，执行回退"
+    late = next(chunk for chunk in corpus.chunks if chunk.heading_path.endswith("结果"))
+    window._render_structured_area(
+        {
+            "facets": [
+                {
+                    "dimension": "topic",
+                    "value": "回退步骤与校验点",
+                    "score": 0.88,
+                    "source": "agent",
+                    "chunk_id": late.id,
+                    "ordinal": late.ordinal,
+                    "heading_path": late.heading_path,
+                    "quoted": quote,
+                    "span_start": 0,
+                    "span_end": len(quote),
+                }
+            ],
+            "filing": {},
+        }
+    )
+    window.structured_toggle.click()
+    _pump(app, 0.05)
+
+    value = window.structured_body.findChildren(QLabel, "structuredValue")[0]
+    assert value.toolTip().endswith(f"原文：{quote}")
+    score = window.structured_body.findChildren(QLabel, "structuredScore")[0]
+    assert score.text() == "置信度 0.88", "source=agent must be labelled 置信度"
+    assert f"原文：{quote}" in score.toolTip()
+    # The other honest label, from the same stored-source rule.
+    assert PanelsMixin._facet_score_text({"score": 0.5, "source": "embedding"}) == "相似度 0.50"
+    assert PanelsMixin._facet_score_text({"score": 0.5}) == "0.50", (
+        "a row with no source still gets a bare number, never a guessed label"
+    )
+
+
 def test_document_without_facets_shows_the_empty_hint(corpus, window) -> None:
     from knowledge_base.ui.panels import STRUCTURED_EMPTY
 

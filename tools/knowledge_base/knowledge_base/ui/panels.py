@@ -115,9 +115,9 @@ STRUCTURED_STALE = "出处已失效"
 STRUCTURED_DOCUMENT = "§全文"
 
 #: Sources that mean "an agent/model judged this", and sources that mean "an embedding compared
-#: this". The ``document_facets`` reply in the current tree does not carry ``source`` (the query
-#: projects dimension/value/score/chunk/ordinal/heading only), so a row without one falls back to a
-#: bare number instead of guessing a label - see ``_facet_score_text``.
+#: this". The ``document_facets`` reply projects ``chunk_facets.source`` (v9), so the label is
+#: chosen from stored evidence; a row from an older/stored reply without one still falls back to a
+#: bare number rather than guessing - see ``_facet_score_text``.
 STRUCTURED_CONFIDENCE_SOURCES = frozenset({"agent", "model", "llm", "classifier", "classify", "smart"})
 STRUCTURED_SIMILARITY_SOURCES = frozenset(
     {"embedding", "vector", "semantic", "similarity", "prototype", "seed"}
@@ -1549,7 +1549,7 @@ class PanelsMixin:
         layout.addStretch(1)
 
     def _structured_row_widget(self, facet: dict) -> QWidget:
-        """One compact facet row: 出处 chip · value · score."""
+        """One compact facet row: 出处 chip · value · score, with the citation on hover."""
         row = QWidget()
         row.setObjectName("structuredRow")
         box = QHBoxLayout(row)
@@ -1559,29 +1559,34 @@ class PanelsMixin:
         heading_path = str(facet.get("heading_path") or "")
         ordinal = facet.get("ordinal")
         body_prefix = self._facet_body_prefix(facet)
+        quoted = " ".join(str(facet.get("quoted") or "").split())
         stale = self._facet_chunk_stale(facet)
+        chip_tooltip = self._chunk_tooltip(heading_path, ordinal, chunk_id)
+        if quoted:
+            chip_tooltip = f"{chip_tooltip}\n原文：{quoted}"
         chip = self._make_source_chip(
             chunk_id=chunk_id,
             heading_path=heading_path,
             ordinal=ordinal,
             body_prefix=body_prefix,
             stale=stale,
-            tooltip=self._chunk_tooltip(heading_path, ordinal, chunk_id),
+            tooltip=chip_tooltip,
         )
         box.addWidget(chip, 0)
         value = str(facet.get("value") or "")
         value_label = QLabel(self._short_value(value))
         value_label.setObjectName("structuredValue")
         value_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        value_label.setToolTip(value)
+        value_label.setToolTip(f"{value}\n原文：{quoted}" if quoted else value)
         box.addWidget(value_label, 1)
         score_label = QLabel(self._facet_score_text(facet))
         score_label.setObjectName("structuredScore")
         score_label.setStyleSheet("color:#6b7280; font-size:11px;")
-        score_label.setToolTip(
+        score_hint = (
             "抽取时记录的分数。来源未知时只显示数字，不写成「置信度」或「相似度」——"
             "两者含义不同，猜一个标签就是伪造证据。"
         )
+        score_label.setToolTip(f"原文：{quoted}\n{score_hint}" if quoted else score_hint)
         box.addWidget(score_label, 0)
         return row
 
@@ -1595,8 +1600,9 @@ class PanelsMixin:
         """Honest score wording: only label the number when the stored source says what it is.
 
         ``置信度`` is a model/agent judgement; ``相似度`` is an embedding comparison. They are not
-        interchangeable, so a row whose reply has no ``source`` (the ``document_facets`` reply in
-        this tree does not project one) keeps the bare number instead of inventing either label.
+        interchangeable, so a row whose reply has no ``source`` keeps the bare number instead of
+        inventing either label. The ``document_facets`` reply projects the stored source (v9), so
+        in practice every live facet row now gets the honest label.
         """
         try:
             score = float(facet.get("score") or 0.0)

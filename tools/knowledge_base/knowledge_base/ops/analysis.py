@@ -26,7 +26,18 @@ class AnalysisOps:
             "dimensions": [
                 {"dimension": name, "values": values, "documents": docs}
                 for name, values, docs in self.db.facet_dimension_counts()
-            ]
+            ],
+            # Every registered dimension, canonical and unknown alike. An unknown one is not an
+            # error - it is a term nobody has reviewed yet, and this is where that review starts.
+            "terms": [
+                {
+                    "dimension": row["dimension"],
+                    "canonical": row["canonical"],
+                    "aliases": self._term_aliases(row["aliases"]),
+                    "language": row["language"],
+                }
+                for row in self.db.facet_terms()
+            ],
         }
         dimension = args.get("dimension")
         if dimension:
@@ -35,6 +46,22 @@ class AnalysisOps:
                 for value, docs in self.db.facet_value_counts(str(dimension))
             ]
         return payload
+
+    @staticmethod
+    def _term_aliases(raw: object) -> list[str]:
+        """Decode ``facet_terms.aliases`` for the review surface; tolerate a hand-edited row."""
+        if isinstance(raw, (list, tuple)):
+            return [str(item) for item in raw]
+        text = str(raw or "").strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return [item.strip() for item in text.split(",") if item.strip()]
+        if isinstance(parsed, list):
+            return [str(item) for item in parsed]
+        return []
 
     @op("list_seeds")
     def _op_list_seeds(self, args: dict, progress: Progress, cancel: threading.Event) -> dict:
@@ -116,9 +143,18 @@ class AnalysisOps:
                     "dimension": row["dimension"],
                     "value": row["value"],
                     "score": float(row["score"]),
+                    # ``source`` is what lets the view say 置信度 (agent/model) or 相似度
+                    # (embedding/similarity) instead of printing a bare number.
+                    "source": str(row["source"] or ""),
                     "chunk_id": row["chunk_id"],
                     "ordinal": int(row["ordinal"]),
                     "heading_path": row["heading_path"] or "",
+                    # The supporting sentence, when acceptance recorded one. ``quoted``/``spans``
+                    # are NULL/-1 for a rule-extracted facet and for an accepted facet whose
+                    # chunk no longer contains the value.
+                    "quoted": str(row["quoted"] or ""),
+                    "span_start": int(row["span_start"]) if row["span_start"] is not None else -1,
+                    "span_end": int(row["span_end"]) if row["span_end"] is not None else -1,
                 }
                 for row in rows
             ],
@@ -234,6 +270,9 @@ class AnalysisOps:
                 rows = [facet.as_row() for facet in analyze.extract_facets(body)]
                 phrases = analyze.keyphrases(body, limit=8)
                 rows.extend(("keyword", phrase, 1.0, "rule", -1, -1) for phrase in phrases)
+                # The vocabulary hook: ``版本`` and ``VERSION`` must land under the one canonical
+                # dimension, exactly as they do when staging an agent answer.
+                rows = analyze.canonical_facet_rows(rows, self.db.resolve_facet_dimension)
                 self.db.replace_facets(chunk.id, document.id, rows)
                 # Record the state *after* the facets, and unconditionally: a chunk that yields
                 # no facets is analysed, not un-analysed (the evaluation found exactly one such

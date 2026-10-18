@@ -27,7 +27,33 @@ from typing import Iterable, Sequence
 
 from knowledge_base.textutil import to_grams
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
+
+#: The starter vocabulary for :data:`facet_terms`: ``(canonical, aliases, language)``.
+#:
+#: It is drawn **only** from the dimensions `analyze.RULES` actually produces, so the table never
+#: claims a fact type the extractor cannot find. ``canonical`` is the rule's own name (the string
+#: already stored in ``chunk_facets.dimension``); the aliases are the Chinese spellings a person or
+#: an agent is likely to send. A database seeded before this tuple grew keeps its rows - seeding is
+#: ``INSERT OR IGNORE``.
+FACET_TERM_SEEDS: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("date", ("日期", "时间"), "zh"),
+    ("version", ("版本", "版本号"), "zh"),
+    ("path", ("路径", "文件路径"), "zh"),
+    ("url", ("链接", "网址", "链接地址"), "zh"),
+    ("email", ("邮箱", "电子邮件"), "zh"),
+    ("ip", ("IP地址", "IP 地址"), "zh"),
+    ("size", ("大小", "文件大小", "体积"), "zh"),
+    ("percent", ("百分比", "占比", "比例"), "zh"),
+    ("marker", ("标记", "标记类型"), "zh"),
+    ("issue", ("议题", "工单"), "zh"),
+    ("hash", ("哈希", "哈希值"), "zh"),
+    ("identifier", ("标识符", "标识"), "zh"),
+)
+
+#: Upper bound on a stored citation. A supporting sentence is shown in a tooltip, not read as a
+#: paragraph, and an unbounded quote would make one staged row arbitrarily large.
+CITATION_LIMIT = 200
 
 #: ``collection_seeds.kind`` values. A *sample* is an example snippet of the category (the
 #: few-shot prototype the classifier was built around); a *description* is one sentence saying what
@@ -255,6 +281,9 @@ CREATE TABLE IF NOT EXISTS staged_changes(
   value TEXT NOT NULL,
   score REAL NOT NULL DEFAULT 1.0,
   before TEXT NOT NULL DEFAULT '',
+  -- v9: the supporting sentence the agent offered for this item, if it offered one. NULL means
+  -- "none"; acceptance then derives the surrounding line from the chunk instead of inventing it.
+  quoted TEXT,
   state TEXT NOT NULL DEFAULT 'pending',
   fingerprint TEXT NOT NULL,
   created_at TEXT NOT NULL,
@@ -298,6 +327,37 @@ CREATE TABLE IF NOT EXISTS api_audit(
   bytes INTEGER NOT NULL DEFAULT 0,
   ms REAL NOT NULL DEFAULT 0
 );
+
+-- v9: a controlled vocabulary for facet dimensions, and the sentence that supports one facet.
+--
+--   facet_terms    maps an incoming dimension name (canonical spelling or any alias) to the one
+--                  canonical dimension that is stored. Without it "版本", "version" and "VERSION"
+--                  were three different facts. ``dimension`` is the stable key a facet row uses;
+--                  ``canonical`` is its canonical spelling (kept separate so a display label can
+--                  change later without rewriting stored facts). ``aliases`` is a JSON list.
+--   facet_citations one row per accepted facet, carrying the supporting sentence and its offsets in
+--                  the chunk body. ``quoted`` is nullable: when neither the payload nor the chunk
+--                  text yields a quote, NULL is stored rather than a fabricated sentence.
+CREATE TABLE IF NOT EXISTS facet_terms(
+  dimension TEXT PRIMARY KEY,
+  canonical TEXT NOT NULL,
+  aliases TEXT NOT NULL DEFAULT '[]',
+  language TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_facet_terms_canonical ON facet_terms(canonical);
+CREATE TABLE IF NOT EXISTS facet_citations(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  facet_id INTEGER NOT NULL REFERENCES chunk_facets(id) ON DELETE CASCADE,
+  doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  chunk_id INTEGER NOT NULL DEFAULT 0,
+  quoted TEXT,
+  span_start INTEGER NOT NULL DEFAULT -1,
+  span_end INTEGER NOT NULL DEFAULT -1,
+  created_at TEXT NOT NULL,
+  UNIQUE(facet_id)
+);
+CREATE INDEX IF NOT EXISTS idx_facet_citations_doc ON facet_citations(doc_id);
 """
 
 
@@ -342,6 +402,98 @@ def jsonable(value, depth: int = 0):
     if isinstance(value, bytes):
         return value.decode("utf-8", "replace")
     return str(value)
+
+
+def _one_line(text: object) -> str:
+    """Collapse every whitespace run to one space. A stored quote is a sentence, not a layout."""
+    return " ".join(str(text or "").split()).strip()
+
+
+def clean_quote(text: object, *, limit: int = CITATION_LIMIT) -> str | None:
+    """A citation stripped, collapsed and capped; ``None`` when there is nothing to store.
+
+    Returning ``None`` (rather than ``""``) is what lets the caller record "no quote available"
+    honestly: SQLite keeps NULL, so a later reader can tell absence from an empty sentence.
+    """
+    cleaned = _one_line(text)
+    if not cleaned:
+        return None
+    return cleaned[:limit].rstrip() or None
+
+
+def citation_quote(
+    body: str, value: str, preferred: object = None
+) -> tuple[str | None, int, int]:
+    """The sentence supporting one accepted facet: ``(quoted, span_start, span_end)``.
+
+    ``preferred`` is the agent's own quote, and it wins when present. If it does not occur in the
+    chunk body the quote is still kept (it may come from a part of the document the chunker did not
+    copy) but its offsets stay ``-1`` - a made-up span would make the UI jump to the wrong text.
+
+    With no usable quote the *surrounding line* is used, but only when both the chunk body and the
+    facet value exist and the value actually occurs in the body. If it does not, the answer is
+    ``(None, -1, -1)``: storing an unrelated line would be fabricating evidence. The line is capped
+    at :data:`CITATION_LIMIT` characters while keeping the value inside the window, and a non-negative
+    offset pair always addresses an exact substring of ``body``.
+    """
+    body = str(body or "")
+    given = clean_quote(preferred)
+    if given:
+        start = body.find(given)
+        if start >= 0:
+            return given, start, start + len(given)
+        raw = str(preferred or "").strip()
+        if raw and raw != given:
+            start = body.find(raw)
+            if start >= 0:
+                snippet = raw[:CITATION_LIMIT]
+                return snippet, start, start + len(snippet)
+        return given, -1, -1
+
+    needle = str(value or "").strip()
+    if not body or not needle:
+        return None, -1, -1
+    index = body.find(needle)
+    if index < 0:
+        return None, -1, -1
+
+    line_start = body.rfind("\n", 0, index) + 1
+    line_end = body.find("\n", index)
+    if line_end < 0:
+        line_end = len(body)
+    while line_start < index and body[line_start] in " \t":
+        line_start += 1
+    while line_end > index + len(needle) and body[line_end - 1] in " \t\r":
+        line_end -= 1
+    if line_end - line_start > CITATION_LIMIT:
+        # Keep the matched value inside the window; slide the start, then clamp to the line.
+        half = max((CITATION_LIMIT - len(needle)) // 2, 0)
+        line_start = max(line_start, index - half)
+        line_end = min(line_end, line_start + CITATION_LIMIT)
+        line_start = max(line_start, line_end - CITATION_LIMIT)
+    snippet = body[line_start:line_end].strip()
+    if not snippet:
+        return None, -1, -1
+    offset = body.find(snippet, line_start, line_end)
+    if offset < 0:
+        offset = line_start
+    return snippet, offset, offset + len(snippet)
+
+
+def _parse_aliases(raw: object) -> list[str]:
+    """Read ``facet_terms.aliases``. JSON is the write format; a plain comma list is tolerated."""
+    if isinstance(raw, (list, tuple)):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, list):
+        return [str(item).strip() for item in parsed if str(item).strip()]
+    return [item.strip() for item in text.split(",") if item.strip()]
 
 
 def _tags_from_front_matter(front_matter: str | None) -> list[str]:
@@ -443,6 +595,9 @@ class Database:
         self.vec_enabled = False
         self._closed = False
         self._lock = threading.RLock()
+        #: ``casefolded name -> canonical`` for :data:`facet_terms`; built lazily, dropped whenever
+        #: a term is registered. The table is tiny, but analysis resolves one dimension per facet.
+        self._facet_term_cache: dict[str, str] | None = None
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -473,6 +628,8 @@ class Database:
                 self._migrate_staging_v7_locked()
             if stored < 8:
                 self._migrate_api_v8_locked()
+            if stored < 9:
+                self._migrate_facet_terms_v9_locked()
             self._conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -593,6 +750,114 @@ class Database:
             "CREATE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens(token_hash)"
         )
 
+    def _migrate_facet_terms_v9_locked(self) -> None:
+        """v8 -> v9: add the dimension vocabulary, the ``quoted`` column and the citation table.
+
+        Three things happen, each idempotent on its own:
+
+        * ``facet_terms`` is created by :data:`_SCHEMA` (``IF NOT EXISTS``) and then seeded from
+          :data:`FACET_TERM_SEEDS` with ``INSERT OR IGNORE``. An upgraded database therefore keeps
+          any term a user edited or added; only the missing starter rows are inserted.
+        * ``staged_changes.quoted`` is added with ``ALTER TABLE`` when (and only when) an older
+          database lacks it. Guarded by ``PRAGMA table_info`` rather than the version alone, so an
+          interrupted migration that already altered the table cannot fail the next open.
+        * ``facet_citations`` is created by :data:`_SCHEMA`; a cheap read proves it is usable.
+
+        **No existing facet, staged row or rejection is rewritten.** Old facet dimensions are kept
+        verbatim: rewriting history would turn a review decision the user already made into a
+        different fact. Only new writes go through the vocabulary.
+        """
+        columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(staged_changes)").fetchall()
+        }
+        if "quoted" not in columns:
+            self._conn.execute("ALTER TABLE staged_changes ADD COLUMN quoted TEXT")
+        self._conn.execute("SELECT COUNT(*) FROM facet_terms").fetchone()
+        self._conn.execute("SELECT COUNT(*) FROM facet_citations").fetchone()
+        self._seed_facet_terms_locked()
+
+    def _seed_facet_terms_locked(self) -> None:
+        """Insert the starter vocabulary, keeping every row that is already there."""
+        stamp = utc_now()
+        for canonical, aliases, language in FACET_TERM_SEEDS:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO facet_terms(dimension, canonical, aliases, language, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    canonical,
+                    canonical,
+                    json.dumps(list(aliases), ensure_ascii=False),
+                    language,
+                    stamp,
+                ),
+            )
+        self._facet_term_cache = None
+
+    # ------------------------------------------------------- facet vocabulary
+
+    def _facet_term_index_locked(self) -> dict[str, str]:
+        """``casefolded spelling -> canonical`` for every canonical name and alias in the table."""
+        if self._facet_term_cache is not None:
+            return self._facet_term_cache
+        index: dict[str, str] = {}
+        for row in self._conn.execute(
+            "SELECT dimension, canonical, aliases FROM facet_terms ORDER BY dimension"
+        ):
+            canonical = str(row["canonical"] or row["dimension"])
+            for spelling in (row["dimension"], canonical):
+                text = str(spelling or "").strip()
+                if text:
+                    index.setdefault(text.casefold(), canonical)
+            for alias in _parse_aliases(row["aliases"]):
+                index.setdefault(alias.casefold(), canonical)
+        self._facet_term_cache = index
+        return index
+
+    def resolve_facet_dimension(self, dimension: str, *, register: bool = True) -> str:
+        """Map one incoming dimension to its canonical form, or keep it and register it.
+
+        The rule, in order:
+
+        1. an exact case-insensitive match on a canonical name or an alias wins
+           (``版本`` / ``VERSION`` / ``version`` all resolve to ``version``);
+        2. anything else is returned **unchanged** and, unless ``register`` is false, inserted into
+           ``facet_terms`` with itself as canonical and no aliases. That is the "review later"
+           record: a new dimension is never silently dropped, and never silently renamed either.
+
+        A *composite* dimension such as ``entity:版本`` is deliberately left alone: its suffix is a
+        label for one entity kind, not an alias of the ``version`` dimension, and rewriting it would
+        rename facts that already have a meaning (and would change entity labels into rule names).
+        """
+        text = str(dimension or "").strip()
+        if not text:
+            return ""
+        with self._lock:
+            index = self._facet_term_index_locked()
+            found = index.get(text.casefold())
+            if found is not None:
+                return found
+            if register:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO facet_terms(dimension, canonical, aliases, language, created_at)
+                    VALUES (?, ?, '[]', '', ?)
+                    """,
+                    (text, text, utc_now()),
+                )
+                self._conn.commit()
+                self._facet_term_cache = None
+            return text
+
+    def facet_terms(self) -> list[sqlite3.Row]:
+        """Every registered term, canonical and reviewed-by-nobody alike (the review surface)."""
+        return self.query(
+            "SELECT dimension, canonical, aliases, language, created_at "
+            "FROM facet_terms ORDER BY dimension"
+        )
+
     def _setup_vectors(self, dim: int | None) -> None:
         """Load sqlite-vec and size the vector table to the active model dimension."""
         if dim is None:
@@ -633,6 +898,9 @@ class Database:
 
     def execute(self, sql: str, params: Sequence[object] = ()) -> sqlite3.Cursor:
         with self._lock:
+            # A caller that edits the vocabulary through raw SQL must not be served a stale cache.
+            if "facet_terms" in str(sql).lower():
+                self._facet_term_cache = None
             return self._conn.execute(sql, params)
 
     def query(self, sql: str, params: Sequence[object] = ()) -> list[sqlite3.Row]:
@@ -1095,6 +1363,15 @@ class Database:
         rows = self.query("SELECT id, sha256 FROM chunks WHERE doc_id=?", (doc_id,))
         return {row["sha256"]: row["id"] for row in rows}
 
+    def chunk_body(self, chunk_id: int) -> str | None:
+        """One chunk's text, or ``None`` when the chunk is gone.
+
+        The citation path needs this: the supporting line can only be derived from the stored
+        body, and a missing chunk must produce "no quote" rather than an exception.
+        """
+        rows = self.query("SELECT body FROM chunks WHERE id=?", (int(chunk_id),))
+        return str(rows[0]["body"]) if rows else None
+
     def insert_chunk(
         self,
         *,
@@ -1389,8 +1666,27 @@ class Database:
     # ---------------------------------------------------------------- analysis
 
     def replace_facets(self, chunk_id: int, doc_id: int, facets: Sequence[Sequence[object]]) -> int:
-        """Swap in the facets of one chunk. ``facets`` rows are (dimension, value, score, source, start, end)."""
+        """Swap in the facets of one chunk. ``facets`` rows are (dimension, value, score, source, start, end).
+
+        The dimension is resolved through the vocabulary here as well as in the analysis pipeline:
+        the store is the last writer, and a caller that reaches it directly must not be able to
+        create a second spelling of a known dimension.
+        """
         stamp = utc_now()
+        rows = [
+            (
+                int(chunk_id),
+                int(doc_id),
+                self.resolve_facet_dimension(str(row[0])),
+                str(row[1]),
+                float(row[2]),
+                str(row[3]),
+                int(row[4]),
+                int(row[5]),
+                stamp,
+            )
+            for row in facets
+        ]
         with self._lock:
             self._conn.execute("DELETE FROM chunk_facets WHERE chunk_id = ?", (int(chunk_id),))
             self._conn.executemany(
@@ -1399,20 +1695,7 @@ class Database:
                     (chunk_id, doc_id, dimension, value, score, source, span_start, span_end, analyzed_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                [
-                    (
-                        int(chunk_id),
-                        int(doc_id),
-                        str(row[0]),
-                        str(row[1]),
-                        float(row[2]),
-                        str(row[3]),
-                        int(row[4]),
-                        int(row[5]),
-                        stamp,
-                    )
-                    for row in facets
-                ],
+                rows,
             )
             self._conn.commit()
         return len(facets)
@@ -1517,13 +1800,20 @@ class Database:
         flat list: ``topic`` facets are attached to the section's own chunk, so ``heading_path`` is
         what turns "一句话主题" into "某小节：一句话主题". ``facets_for_document`` cannot carry the
         heading because it groups by (dimension, value) across chunks.
+
+        Three columns travel beyond what the view first needed, because the structured area cannot
+        ask a second question per row: ``source`` (so a score can honestly be labelled 置信度 vs
+        相似度), and the facet's citation (``quoted`` with its offsets). The citation join is
+        ``LEFT``: a rule-extracted facet has no citation and must still be listed.
         """
         return self.query(
             """
-            SELECT f.dimension, f.value, f.score, f.chunk_id,
-                   c.ordinal AS ordinal, c.heading_path AS heading_path
+            SELECT f.dimension, f.value, f.score, f.source, f.chunk_id,
+                   c.ordinal AS ordinal, c.heading_path AS heading_path,
+                   fc.quoted AS quoted, fc.span_start AS span_start, fc.span_end AS span_end
               FROM chunk_facets f
               JOIN chunks c ON c.id = f.chunk_id
+              LEFT JOIN facet_citations fc ON fc.facet_id = f.id
              WHERE f.doc_id = ?
              ORDER BY c.ordinal, f.dimension, f.value
              LIMIT ?
@@ -1943,19 +2233,85 @@ class Database:
         source: str = "agent",
     ) -> bool:
         """Write one accepted facet. Returns False when it was already there (a no-op)."""
-        if self.facet_exists(chunk_id, dimension, value):
-            return False
+        written, _facet_id = self.add_facet(
+            chunk_id=chunk_id,
+            doc_id=doc_id,
+            dimension=dimension,
+            value=value,
+            score=score,
+            source=source,
+        )
+        return written
+
+    def add_facet(
+        self,
+        *,
+        chunk_id: int,
+        doc_id: int,
+        dimension: str,
+        value: str,
+        score: float = 1.0,
+        source: str = "agent",
+    ) -> tuple[bool, int | None]:
+        """Write one accepted facet and return ``(written, facet_id)``.
+
+        Acceptance needs the row id to attach its citation, so the insert is kept in one place:
+        resolving the dimension, checking whether it already existed and writing the row.
+        """
+        resolved = self.resolve_facet_dimension(dimension)
+        if self.facet_exists(chunk_id, resolved, value):
+            return False, None
         with self._lock:
-            self._conn.execute(
+            cursor = self._conn.execute(
                 """
                 INSERT OR IGNORE INTO chunk_facets
                     (chunk_id, doc_id, dimension, value, score, source, span_start, span_end, analyzed_at)
                 VALUES (?, ?, ?, ?, ?, ?, -1, -1, ?)
                 """,
-                (int(chunk_id), int(doc_id), str(dimension), str(value), float(score), str(source), utc_now()),
+                (int(chunk_id), int(doc_id), resolved, str(value), float(score), str(source), utc_now()),
             )
             self._conn.commit()
-        return True
+        facet_id = int(cursor.lastrowid) if cursor.rowcount else None
+        return (facet_id is not None), facet_id
+
+    def add_facet_citation(
+        self,
+        *,
+        facet_id: int,
+        doc_id: int,
+        chunk_id: int,
+        value: str = "",
+        quoted: object = None,
+    ) -> str | None:
+        """Record the citation of one accepted facet; returns the stored quote (or ``None``).
+
+        The quote from the staged item wins. Without one, :func:`citation_quote` derives the
+        surrounding line from the chunk body - and returns NULL when the value does not occur
+        there, because a citation that does not cite is worse than an empty one. The row is still
+        written with ``quoted = NULL`` so "accepted, no quote available" is a recorded fact.
+        """
+        body = self.chunk_body(chunk_id) or ""
+        stored, span_start, span_end = citation_quote(body, value, quoted)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO facet_citations
+                    (facet_id, doc_id, chunk_id, quoted, span_start, span_end, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (int(facet_id), int(doc_id), int(chunk_id), stored, int(span_start), int(span_end), utc_now()),
+            )
+            self._conn.commit()
+        return stored
+
+    def facet_citation(self, facet_id: int) -> sqlite3.Row | None:
+        """The citation of one facet, for callers that verify what acceptance recorded."""
+        rows = self.query(
+            "SELECT facet_id, doc_id, chunk_id, quoted, span_start, span_end, created_at "
+            "FROM facet_citations WHERE facet_id = ?",
+            (int(facet_id),),
+        )
+        return rows[0] if rows else None
 
     def stage_change(
         self,
@@ -1969,6 +2325,7 @@ class Database:
         score: float = 1.0,
         before: str = "",
         already_present: bool = False,
+        quoted: object = None,
     ) -> str:
         """Stage one atomic change. Returns ``staged`` / ``already_present`` / ``remembered``.
 
@@ -1978,28 +2335,40 @@ class Database:
           visible instead of looking like the item vanished.
         * a fingerprint in ``staged_rejections`` is skipped entirely (``remembered``): the user
           already said no to exactly this change and must not be asked again.
+        * the dimension is resolved through :meth:`resolve_facet_dimension` **before** the
+          fingerprint is computed, so a remembered refusal of ``版本`` also covers ``version``.
+          Only facets are vocabulary-controlled; ``content`` and ``new_label`` carry pseudo
+          dimensions (a proposal id, the literal ``category``) and are left alone.
+        * ``quoted`` is the supporting sentence, when the payload offered one. It is stored now
+          because the payload is gone by acceptance; a missing quote stays NULL and is derived
+          from the chunk then.
         """
-        fingerprint = self.staged_fingerprint(doc_id, chunk_id, kind, dimension, value)
+        resolved = str(dimension)
+        if str(kind) not in ("content", "new_label"):
+            resolved = self.resolve_facet_dimension(resolved)
+        fingerprint = self.staged_fingerprint(doc_id, chunk_id, kind, resolved, value)
         if self.rejection_remembered(fingerprint):
             return "remembered"
         state = "already_present" if already_present else "pending"
+        stored_quote = clean_quote(quoted)
         with self._lock:
             self._conn.execute(
                 """
                 INSERT OR IGNORE INTO staged_changes
-                    (batch_id, doc_id, chunk_id, kind, dimension, value, score, before, state,
-                     fingerprint, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (batch_id, doc_id, chunk_id, kind, dimension, value, score, before, quoted,
+                     state, fingerprint, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     int(batch_id),
                     int(doc_id),
                     int(chunk_id),
                     str(kind),
-                    str(dimension),
+                    resolved,
                     str(value),
                     float(score),
                     str(before),
+                    stored_quote,
                     state,
                     fingerprint,
                     utc_now(),
@@ -2025,7 +2394,7 @@ class Database:
         return self.query(
             f"""
             SELECT c.id, c.batch_id, c.doc_id, c.chunk_id, c.kind, c.dimension, c.value,
-                   c.score, c.before, c.state, c.fingerprint, c.created_at,
+                   c.score, c.before, c.quoted, c.state, c.fingerprint, c.created_at,
                    d.title AS document_title, d.rel_path,
                    ch.heading_path AS heading_path, ch.ordinal AS ordinal,
                    b.task_id AS task_id

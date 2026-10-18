@@ -367,6 +367,7 @@ class AgentOps:
         *,
         before: str = "",
         present: bool = False,
+        quoted: str = "",
     ) -> None:
         """Stage one item and count the outcome; the database decides remembered vs new."""
         result = self.db.stage_change(
@@ -379,6 +380,7 @@ class AgentOps:
             score=score,
             before=before,
             already_present=present,
+            quoted=quoted,
         )
         if result == "staged":
             counts["staged"] = int(counts.get("staged") or 0) + 1
@@ -388,6 +390,35 @@ class AgentOps:
             counts["already_present"] = int(counts.get("already_present") or 0) + 1
         else:
             counts["remembered"] = int(counts.get("remembered") or 0) + 1
+
+    @staticmethod
+    def _entry_quote(entry: dict) -> str:
+        """The supporting sentence an agent attached to a whole document entry or section."""
+        if not isinstance(entry, dict):
+            return ""
+        return str(entry.get("quoted") or "").strip()
+
+    @staticmethod
+    def _item_quote(entry: dict, dimension: str, value: str) -> str:
+        """A per-item quote for an entity or label, matched by its normalised value.
+
+        The wire format is optional and additive: ``{"label": "版本", "value": "v7.1.9",
+        "quoted": "..."}``. Older agents simply omit it, and ``agent.normalize`` is untouched -
+        it only ever returned the facet row, so the quote is read from the raw payload here.
+        """
+        if not isinstance(entry, dict):
+            return ""
+        if dimension.startswith("entity:"):
+            for entity in entry.get("entities") or []:
+                if not isinstance(entity, dict):
+                    continue
+                if str(entity.get("value") or "").strip()[:200] == value:
+                    return str(entity.get("quoted") or "").strip()
+        elif dimension == "label":
+            for item in entry.get("labels") or []:
+                if isinstance(item, dict) and str(item.get("label") or "").strip()[:60] == value:
+                    return str(item.get("quoted") or "").strip()
+        return ""
 
     def _stage_agent_result(
         self, document_id: int, payload: dict, labels: list[str], batch_id: int
@@ -427,6 +458,15 @@ class AgentOps:
         normalized = agent.normalize(payload, labels)
         first_chunk = int(chunks[0].id)
         valid = {int(chunk.id) for chunk in chunks}
+        document_quote = self._entry_quote(payload)
+        raw_sections: dict[int, dict] = {}
+        for item in payload.get("sections") or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                raw_sections[int(item.get("chunk_id"))] = item
+            except (TypeError, ValueError):
+                continue
 
         for row in normalized["facets"]:
             dimension, value, score = str(row[0]), str(row[1]), float(row[2])
@@ -443,12 +483,15 @@ class AgentOps:
                 value,
                 score,
                 present=self.db.facet_exists(first_chunk, dimension, value),
+                quoted=self._item_quote(payload, dimension, value) or document_quote,
             )
 
         for section in normalized["sections"]:
             chunk_id = int(section["chunk_id"])
             if chunk_id not in valid:
                 continue
+            raw_section = raw_sections.get(chunk_id) or {}
+            section_quote = self._entry_quote(raw_section) or document_quote
             for row in section["facets"]:
                 dimension, value, score = str(row[0]), str(row[1]), float(row[2])
                 kind = self._staged_kind(dimension)
@@ -464,6 +507,7 @@ class AgentOps:
                     value,
                     score,
                     present=self.db.facet_exists(chunk_id, dimension, value),
+                    quoted=self._item_quote(raw_section, dimension, value) or section_quote,
                 )
 
         existing_collections = {row.name for row in self.db.list_collections()}

@@ -194,8 +194,8 @@ def test_a_v7_database_upgrades_to_v8_and_keeps_its_data(tmp_path: Path) -> None
 
     upgraded = Database(path)
     try:
-        assert SCHEMA_VERSION == 8
-        assert upgraded.get_meta("schema_version") == "8"
+        assert SCHEMA_VERSION == 9
+        assert upgraded.get_meta("schema_version") == "9"
         tables = {
             str(row["name"])
             for row in upgraded.query("SELECT name FROM sqlite_master WHERE type='table'")
@@ -213,10 +213,10 @@ def test_a_v7_database_upgrades_to_v8_and_keeps_its_data(tmp_path: Path) -> None
         upgraded.close()
 
 
-def test_a_fresh_database_starts_at_v8_with_empty_api_tables(tmp_path: Path) -> None:
+def test_a_fresh_database_starts_at_v9_with_empty_api_tables(tmp_path: Path) -> None:
     database = Database(tmp_path / "fresh.db")
     try:
-        assert database.get_meta("schema_version") == "8"
+        assert database.get_meta("schema_version") == "9"
         assert database.query("SELECT COUNT(*) AS n FROM api_tokens")[0]["n"] == 0
         assert database.query("SELECT COUNT(*) AS n FROM api_audit")[0]["n"] == 0
     finally:
