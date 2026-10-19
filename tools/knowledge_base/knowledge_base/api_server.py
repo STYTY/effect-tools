@@ -446,6 +446,13 @@ _STATIC_ROUTES: dict[str, tuple[_Route, ...]] = {
     "/v1/documents": (_Route("/v1/documents", ("GET",), "read", "_read_documents"),),
     # op: search (ops/browse.py).
     "/v1/search": (_Route("/v1/search", ("GET",), "read", "_read_search"),),
+    # The one-call path for "look this up": search plus a best hit, so an agent that only wants an
+    # answer does not have to walk documents -> detail first.  A composition, not a second index.
+    "/v1/answer": (_Route("/v1/answer", ("GET",), "read", "_read_answer"),),
+    # The same route table as OpenAPI 3.1, for clients that ship their own tool schema.
+    "/v1/openapi.json": (
+        _Route("/v1/openapi.json", ("GET",), "read", "_read_openapi"),
+    ),
     # op: list_facets (ops/analysis.py).
     "/v1/facets": (_Route("/v1/facets", ("GET",), "read", "_read_facets"),),
     # The suggestion round trip. The GET is ``read`` (accepted suggestions are ordinary library
@@ -654,8 +661,11 @@ _ENDPOINT_SPECS: dict[tuple[str, str], _EndpointSpec] = {
         },
     ),
     ("GET", "/v1/vocabulary"): _EndpointSpec(
-        "已有标签，以及 keyword/entity/label 等维度的取值与文档数。",
-        (_param_spec("top", "integer", default=60),),
+        "已有标签，以及 keyword/entity/label 等维度的取值与文档数；limit 与 top 等价（top 保留兼容）。",
+        (
+            _param_spec("limit", "integer", default=60),
+            _param_spec("top", "integer", default=60),
+        ),
         {
             "top": 60,
             "tags": [{"value": "部署", "count": 8}],
@@ -722,6 +732,48 @@ _ENDPOINT_SPECS: dict[tuple[str, str], _EndpointSpec] = {
                 }
             ],
             "errors": [],
+        },
+    ),
+    ("GET", "/v1/answer"): _EndpointSpec(
+        "一次调用拿到可引用的答案片段：最佳命中与命中列表（标题、摘录、chunk_id、document_id），"
+        "适合只想知道「答案在哪一段」、不想先列文档再读详情的调用方。",
+        (
+            _param_spec("q", "string", required=True),
+            _param_spec("mode", "string", default="hybrid"),
+            _param_spec("limit", "integer", default=3),
+        ),
+        {
+            "query": "回滚前要确认什么",
+            "mode": "hybrid",
+            "count": 1,
+            "best": {
+                "document_id": 12,
+                "chunk_id": 456,
+                "title": "回滚手册",
+                "heading_path": "回滚 > 校验点",
+                "score": 0.82,
+                "excerpt": "先摘流量，再执行回滚……",
+            },
+            "hits": [
+                {
+                    "document_id": 12,
+                    "chunk_id": 456,
+                    "title": "回滚手册",
+                    "heading_path": "回滚 > 校验点",
+                    "score": 0.82,
+                    "excerpt": "先摘流量，再执行回滚……",
+                }
+            ],
+            "next": "需要完整小节时 GET /v1/documents/12；引用时带上 document_id 与 chunk_id。",
+        },
+    ),
+    ("GET", "/v1/openapi.json"): _EndpointSpec(
+        "本服务全部端点、参数与鉴权方式的 OpenAPI 3.1 描述，供 function calling / MCP 客户端直接消费。",
+        (),
+        {
+            "openapi": "3.1.0",
+            "info": {"title": "effect-tools knowledge base", "version": API_VERSION},
+            "paths": {"/v1/whoami": {"get": {"summary": "令牌范围与库规模"}}},
         },
     ),
     ("GET", "/v1/facets"): _EndpointSpec(
@@ -872,6 +924,18 @@ def _route_availability(route: _Route) -> str:
     return "live" if route.implemented else "not_implemented"
 
 
+def _route_group(route: _Route) -> str:
+    """``read`` / ``write`` / ``planned``: the only grouping a caller has to think about.
+
+    Derived from the route itself (scope + availability), so a route cannot land in the wrong
+    bucket: the annotation stubs are ``planned`` and never look like something to call today,
+    while ``annotate`` routes that do work (the suggestion POST) are ``write``.
+    """
+    if not route.implemented:
+        return "planned"
+    return "read" if route.scope == "read" else "write"
+
+
 def _route_row(route: _Route) -> dict:
     """The route's identity: what ``/v1/implementation`` and the contract both publish."""
     return {
@@ -879,6 +943,7 @@ def _route_row(route: _Route) -> dict:
         "path": route.template,
         "scope_required": route.scope,
         "availability": _route_availability(route),
+        "group": _route_group(route),
     }
 
 
@@ -916,6 +981,7 @@ def _agent_brief(url: str, instance: str) -> str:
             "推荐顺序：先 GET /v1/whoami 确认令牌范围和库规模，再 GET /v1/contract 读本份契约。",
             "然后 GET /v1/taxonomy 看已有分类树，GET /v1/vocabulary 复用已有标签/关键词/实体，避免造同义新词。",
             "接着 GET /v1/documents（用 query / since / limit 缩小范围）拿文档 id，再 GET /v1/documents/{id} 看详情与 facets。",
+            "只想查资料时用 GET /v1/answer?q=…：一次返回最佳命中（标题、摘录、document_id、chunk_id），不必先列文档。",
             "GET /v1/documents/{id}/related 找相邻文档补充上下文；最后把结果 POST 到 /v1/annotations。",
             "写入是「暂存待审」：批注先进「待审核变更」，用户逐条接受后才落库；本版本两个批注接口返回 501，重试无用。",
             "想改进这个工具本身时：先 GET /v1/implementation 读能力清单、已记录的实测数字与已知限制，再用 POST /v1/suggestions 提交建议；建议同样先进暂存区，用户接受后才记录。",
@@ -929,6 +995,7 @@ def _agent_brief(url: str, instance: str) -> str:
             "出错先看 HTTP 状态码和 error.code：401 换令牌，403 换更大范围，404 换 id，503 稍后重试，501 表示功能未开放。",
             f"本服务地址：{url}（instance {instance[:8]}），说明文件是数据库同目录的 api.json。",
             "如果本段文字与 GET /v1/contract 的任何字段不一致，以 GET /v1/contract 为准；它才是唯一的事实来源。",
+            "需要机器可读的接口描述（function calling / MCP）时用 GET /v1/openapi.json；它是 OpenAPI 3.1。",
             "回复尽量紧凑：先结论，再依据，不要复述整篇文档。",
             "开始前先调用 GET /v1/contract（或加 ?format=markdown 看可读版）。",
         )
@@ -1164,7 +1231,7 @@ def build_contract(*, url: str, discovery_file: str, instance: str) -> dict:
                     "default": MAX_TAXONOMY_LIMIT,
                     "max": MAX_TAXONOMY_LIMIT,
                 },
-                "vocabulary": {"param": "top", "default": 60, "max": MAX_TOP},
+                "vocabulary": {"param": "limit", "alias": "top", "default": 60, "max": MAX_TOP},
                 "related": {"param": "k", "default": 5, "max": MAX_RELATED},
             },
             "max_query_chars": MAX_QUERY_CHARS,
@@ -1174,6 +1241,85 @@ def build_contract(*, url: str, discovery_file: str, instance: str) -> dict:
             "max_response_bytes": MAX_RESPONSE_BYTES,
             "request_timeout_seconds": SOCKET_TIMEOUT_SECONDS,
         },
+    }
+
+
+def _openapi_type(type_: str) -> str:
+    """Map the contract's parameter type words onto OpenAPI schema types."""
+    return {"integer": "integer", "number": "number", "boolean": "boolean"}.get(
+        str(type_).strip().lower(), "string"
+    )
+
+
+def _openapi_operation(route: _Route) -> dict:
+    """One OpenAPI operation, built from the same spec the contract publishes."""
+    spec = _ENDPOINT_SPECS[(route.methods[0], route.template)]
+    parameters = []
+    for param in spec.params:
+        name = str(param["name"])
+        in_path = "{" + name + "}" in route.template
+        entry = {
+            "name": name,
+            "in": "path" if in_path else "query",
+            "required": bool(param["required"] or in_path),
+            "schema": {"type": _openapi_type(str(param["type"]))},
+        }
+        if param.get("default") is not None:
+            entry["schema"]["default"] = param["default"]
+        parameters.append(entry)
+    operation: dict = {
+        "operationId": f"{route.methods[0].lower()}_{route.template.strip('/').replace('/', '_').replace('{', '').replace('}', '')}",
+        "summary": spec.description.split("。")[0] or spec.description,
+        "description": spec.description,
+        "parameters": parameters,
+        "responses": {
+            "200": {
+                "description": "成功",
+                "content": {"application/json": {"example": dict(spec.example)}},
+            }
+        },
+        "security": [{"bearerAuth": []}],
+        "x-scope": route.scope,
+        "x-group": _route_group(route),
+    }
+    if route.methods[0] == "POST":
+        payload_key = "suggestions" if route.template == "/v1/suggestions" else "annotations"
+        payload = _WRITE_PAYLOADS[payload_key]
+        operation["requestBody"] = {
+            "required": True,
+            "content": {"application/json": {"schema": payload["schema"]}},
+        }
+    if not route.implemented:
+        operation["deprecated"] = True
+        operation["responses"]["501"] = {"description": "本版本未开放（not_implemented）"}
+    return operation
+
+
+def build_openapi(*, url: str, instance: str) -> dict:
+    """OpenAPI 3.1 generated from the live route table - never a second hand-written document.
+
+    Paths, methods, parameters and examples come from ``ROUTES`` and ``_ENDPOINT_SPECS``, the same
+    sources ``/v1/contract`` uses, so the machine-readable description cannot drift from the prose
+    one.  ``x-scope`` / ``x-group`` carry the two facts a tool schema has no field for.
+    """
+    paths: dict[str, dict] = {}
+    for route in ROUTES:
+        paths.setdefault(route.template, {})[route.methods[0].lower()] = _openapi_operation(route)
+    return {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "effect-tools 知识库 API",
+            "version": API_VERSION,
+            "description": "本机只读优先的知识库 HTTP API；写入只进暂存区，由用户审阅后落库。",
+            "x-instance": instance,
+        },
+        "servers": [{"url": str(url), "description": "本机回环地址（端口随启动变化）"}],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {"type": "http", "scheme": "bearer", "description": "设置 → 智能体访问里创建的令牌"},
+            }
+        },
+        "paths": paths,
     }
 
 
@@ -1875,6 +2021,18 @@ class ApiServer:
             )
         raise HttpError(400, "invalid_parameter", "format must be json or markdown")
 
+    def _read_openapi(
+        self, query: Mapping[str, list[str]], params: dict, token: ApiToken, body: dict
+    ) -> _Response:
+        """The same route table as OpenAPI 3.1, for clients that bring their own tool schema.
+
+        Generated from ``ROUTES`` / ``_ENDPOINT_SPECS`` at request time, so it describes this
+        server's live URLs and cannot drift from ``/v1/contract``.  It reads no database rows and
+        needs only the ``read`` scope enforced by the shared request path.
+        """
+        del query, params, token, body
+        return _Response(200, build_openapi(url=self._url or "", instance=self.instance))
+
     def _read_taxonomy(
         self, query: Mapping[str, list[str]], params: dict, token: ApiToken, body: dict
     ) -> _Response:
@@ -2006,12 +2164,14 @@ class ApiServer:
         is named ``count`` on the wire.
         """
         del params, token, body
+        # ``top`` was the original name; ``limit`` is the uniform one. Both work, limit wins when
+        # both are present, and the reply keeps ``top`` so existing clients do not break.
         top = _clamp_int(
-            _param(query, "top", "60"),
+            _param(query, "limit") or _param(query, "top", "60"),
             default=60,
             minimum=1,
             maximum=MAX_TOP,
-            name="top",
+            name="limit",
         )
         tags = [
             {
@@ -2356,6 +2516,51 @@ class ApiServer:
                 "hits": hits,
                 "count": len(hits),
                 "limit": limit,
+            },
+        )
+
+    def _read_answer(
+        self, query: Mapping[str, list[str]], params: dict, token: ApiToken, body: dict
+    ) -> _Response:
+        """The shortest path from a question to quotable context: search plus a best hit.
+
+        A composition, not a second index: it calls ``_read_search`` with a smaller default limit
+        and adds ``best`` (the first hit) and a ``next`` hint.  The excerpt is still the retrieval
+        snippet, so citing it cannot invent text, and ``document_id`` / ``chunk_id`` are the ids to
+        quote.  Agents that only want "where is this answered" stop here instead of walking
+        documents -> detail first.
+        """
+        del params
+        limit = _clamp_int(
+            _param(query, "limit", "3"),
+            default=3,
+            minimum=1,
+            maximum=MAX_SEARCH_LIMIT,
+            name="limit",
+        )
+        merged = {key: list(value) for key, value in query.items()}
+        merged["limit"] = [str(limit)]
+        data = _as_dict(self._read_search(merged, {}, token, body).payload)
+        # Sliced here as well as in the operation: the endpoint promises ``limit`` hits, and an
+        # operation that returns more must not turn the answer into a dump.
+        hits = _as_list(data.get("hits"))[:limit]
+        best = dict(hits[0]) if hits and isinstance(hits[0], dict) else None
+        document_id = best.get("document_id") if best else None
+        next_hint = (
+            f"需要完整小节时 GET /v1/documents/{document_id}；引用时带上 document_id 与 chunk_id。"
+            if best
+            else "没有命中：换关键词，或改用 mode=vector 让语义检索兜底。"
+        )
+        return _Response(
+            200,
+            {
+                "query": data.get("query"),
+                "mode": data.get("mode"),
+                "elapsed_ms": data.get("elapsed_ms"),
+                "count": len(hits),
+                "best": best,
+                "hits": hits,
+                "next": next_hint,
             },
         )
 

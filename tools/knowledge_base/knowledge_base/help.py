@@ -301,24 +301,43 @@ opencode
     (
         "本机 HTTP API：智能体直接读库",
         """
-不想每次导出任务包？打开 **设置 → 智能体访问**，知识库会在本机回环地址上开一个小 HTTP 服务，
-智能体拿令牌就能直接查**实时**数据库，而不是一份导出快照。服务只监听 `127.0.0.1`，
-端口每次启动随机分配，所以**不要写死地址** —— 地址在数据库旁边的 `api.json` 里。
+不想每次导出任务包？打开 **设置 → 智能体访问**，本机会在回环地址上开一个小 HTTP 服务，
+智能体拿令牌就能直接查**实时**数据库。服务只监听 `127.0.0.1`，端口每次启动随机分配，
+所以**不要写死地址** —— 地址在数据库同目录的 `api.json` 里。
+
+### 0. 三条命令跑通
+
+1. 设置 → 智能体访问：勾选启用，选权限（`read` 只读 / `annotate` 批注 / `content` 内容提案），
+   点「创建令牌」。
+2. 点「**复制接入包**」：地址、令牌、提示词和下面三条命令一次复制。
+3. 粘给智能体，或自己在终端里跑：
+
+```bash
+# 读契约（可读版）：端点、限制、错误码和 agent_brief 都在这里
+curl -s -H "Authorization: Bearer $KB_API_TOKEN" "$KB_API_URL/v1/contract?format=markdown" | head -60
+
+# 查资料：一次拿到最佳命中、摘录和出处 id
+curl -s -H "Authorization: Bearer $KB_API_TOKEN" "$KB_API_URL/v1/answer?q=回滚&limit=3"
+
+# 机器可读的接口描述（OpenAPI 3.1，function calling / MCP 可直接用）
+curl -s -H "Authorization: Bearer $KB_API_TOKEN" "$KB_API_URL/v1/openapi.json"
+```
 
 ### 1. 地址与令牌
 
 - 地址：`api.json` 的 `url` 字段，例如 `http://127.0.0.1:53194`。默认数据库是
   `%LOCALAPPDATA%\\effect-tools\\knowledge.db`，说明文件就是同目录的 `api.json`
-- 令牌：在 **设置 → 智能体访问** 点「创建令牌」，选权限（`read` 只读 / `annotate` 批注 /
-  `content` 内容提案）和有效期（1 小时 / 24 小时 / 7 天 / 30 天 / 永不过期）
-- **明文只显示一次**：关掉设置窗口就再也看不到，只能吊销后重建
-- 每个请求都要带 `Authorization: Bearer <token>`；没有、过期或已吊销一律返回 401
+- 令牌：在 **设置 → 智能体访问** 创建，选权限（`read` / `annotate` / `content`）和有效期
+  （1 小时 / 24 小时 / 7 天 / 30 天 / 永不过期）；**明文只显示一次**，关掉设置就再也看不到，
+  只能吊销后重建；每个请求都要带 `Authorization: Bearer <token>`
+- **令牌是密码**：不要写进任务包、README、代码仓库、日志或截图；泄露后立刻在同一处点「吊销」，
+  下一个请求就会收到 401
 
 读地址（PowerShell）：
 
 ```powershell
 $api = Get-Content "$env:LOCALAPPDATA\\effect-tools\\api.json" -Raw | ConvertFrom-Json
-$api.url
+$env:KB_API_URL = $api.url
 ```
 
 同一条命令的一行版（写进 agent 的脚本时常用）：
@@ -327,67 +346,55 @@ $api.url
 python -c "import json,os;print(json.load(open(os.path.join(os.environ['LOCALAPPDATA'],'effect-tools','api.json'), encoding='utf-8'))['url'])"
 ```
 
-> `api.json` 只是提示：程序崩溃后它可能还在。读到 `url` 后先用 `/v1/whoami` 试一下，
-> 连不上就说明 API 没开，按下面的文件收件箱方式处理。
+> `api.json` 只是提示：程序崩溃后它可能还在。读到 `url` 后先用 `/v1/whoami` 试一下。
 
-### 2. 用 curl 试一下
+### 2. 接口一览（先说"要做什么"，再说调什么）
 
-在 Git Bash / WSL / cmd 里直接执行；PowerShell 里请写 `curl.exe`，否则 `curl` 是
-`Invoke-WebRequest` 的别名，不认下面的参数。
+最常用的顺序：
 
-`whoami` 返回令牌权限、库的计数和 API 版本，用来确认「地址 + 令牌」都对上了：
-
-```bash
-curl -H "Authorization: Bearer $KB_API_TOKEN" "$KB_API_URL/v1/whoami"
+```text
+1. GET  /v1/contract       先读契约；端点、限制或写入格式不确定时以它为准
+2. GET  /v1/whoami         确认令牌 scope 与库规模
+3. GET  /v1/documents      拿文档 id（可加 query / since / limit）
+4. POST /v1/annotations    提交批注 —— 本版本返回 501，暂时跳过
+5. POST /v1/suggestions    提一条建议（scope=annotate，先进暂存区）
 ```
 
-搜索（`mode` 可选 `hybrid` / `fts` / `vector`）：
+只想查资料时不用走完上面五步：`GET /v1/answer` 一次返回最佳命中、摘录和出处 id。
 
-```bash
-curl -H "Authorization: Bearer $KB_API_TOKEN" \\
-  "$KB_API_URL/v1/search?q=回滚&mode=hybrid&limit=5"
-```
+| 方法 | 路径 | 作用域 | 可用性 | 用途 |
+|---|---|---|---|---|
+| `GET` | `/v1/answer?q=&mode=&limit=` | read | 可用 | **一次拿到最佳命中、摘录与 `document_id` / `chunk_id`** |
+| `GET` | `/v1/search?q=&mode=&limit=` | read | 可用 | 检索块；`mode` 取 `hybrid` / `fts` / `vector` |
+| `GET` | `/v1/documents?query=&since=&limit=` | read | 可用 | 文档分页列表（id、标题、块数、标签） |
+| `GET` | `/v1/documents/{id}` | read | 可用 | 单篇详情与 facets（小节编号在这里） |
+| `GET` | `/v1/documents/{id}/related` | read | 可用 | 按标题近似的相关文档 |
+| `GET` | `/v1/facets?dimension=&limit=` | read | 可用 | 维度摘要，或某个维度的取值与文档数 |
+| `GET` | `/v1/taxonomy?limit=` | read | 可用 | 分类树与说明 |
+| `GET` | `/v1/vocabulary?limit=` | read | 可用 | 标签与 keyword / entity / label 取值 |
+| `GET` | `/v1/suggestions?status=` | read | 可用 | 按状态查看优化建议 |
+| `GET` | `/v1/whoami` | read | 可用 | 令牌范围、库的计数、API 版本 |
+| `GET` | `/v1/contract?format=` | read | 可用 | 自描述契约；`format=markdown` 是可读版 |
+| `GET` | `/v1/implementation` | read | 可用 | 能力、实测数字、已知限制 |
+| `GET` | `/v1/openapi.json` | read | 可用 | OpenAPI 3.1，给 function calling / MCP |
+| `POST` | `/v1/suggestions` | annotate | 可用 | 提交建议；只进暂存区，接受后才落库 |
+| `POST` | `/v1/annotations` | annotate | **501** | 提交批注（本版本未开放，重试无用） |
+| `POST` | `/v1/documents/{id}/annotations` | annotate | **501** | 给单篇文档提交批注（本版本未开放） |
 
-不确定端点、鉴权头或写入格式时，让服务自己说明：
+两条规则：
+
+- **写入一律先进「待审核变更」**：任何 scope 都不能直接改正文，`content` 也只是提案。
+- **分页有上限**：documents 100、search 50、facets / taxonomy 200、vocabulary 200、related 20；
+  单次响应 ≤512 KiB，请求体 ≤64 KiB。不要一次拉全库，用 `limit` 和 `since` 缩小范围。
+
+搜一片（`mode` 可选 `hybrid` / `fts` / `vector`）：
 
 ```bash
 curl -s -H "Authorization: Bearer $KB_API_TOKEN" \\
-  http://127.0.0.1:<port>/v1/contract | jq .
+  "$KB_API_URL/v1/search?q=回滚&mode=hybrid&limit=5"
 ```
 
-不确定怎么对接时，先请求 `/v1/contract`：它返回鉴权方式、端点清单、写入格式和一段可直接贴进提示词的 `agent_brief`。
-
-### 3. Python（标准库，不用装依赖）
-
-```python
-import json
-import os
-import urllib.parse
-import urllib.request
-
-query = urllib.parse.urlencode({"q": "回滚", "mode": "hybrid", "limit": 5})
-request = urllib.request.Request(
-    f"{os.environ['KB_API_URL']}/v1/search?{query}",
-    headers={"Authorization": f"Bearer {os.environ['KB_API_TOKEN']}"},
-)
-with urllib.request.urlopen(request, timeout=30) as response:
-    payload = json.load(response)
-
-for hit in payload["hits"]:
-    print(hit["score"], hit["title"], hit["heading_path"])
-```
-
-### 4. 把令牌交给智能体
-
-**令牌是密码。** 拿到它就能读整个库，所以不要写进任务包、README、代码仓库、日志或截图：
-任务包会被复制、转发、归档，令牌会跟着一起泄漏。正确做法是只放进智能体自己的环境变量：
-
-```powershell
-$env:KB_API_URL = (Get-Content "$env:LOCALAPPDATA\\effect-tools\\api.json" -Raw | ConvertFrom-Json).url
-$env:KB_API_TOKEN = "创建令牌时显示的那一串"
-```
-
-请求头长这样（每个请求都要带）：
+每个请求的请求头都一样：
 
 ```http
 GET /v1/whoami HTTP/1.1
@@ -395,54 +402,10 @@ Host: 127.0.0.1:53194
 Authorization: Bearer <token>
 ```
 
-- 泄露后立刻去 **设置 → 智能体访问** 的令牌表格点「吊销」，吊销立即生效：同一个令牌的
-  **下一个请求**就会收到 401；到期也会自动失效
-- 轮换：先建新令牌交给智能体，确认能用后再吊销旧的，不要反过来
-- 记不清是哪一份令牌：表格里只显示前缀（前 8 个字符），足够分辨，但无法还原明文
+### 3. 提交建议：先暂存，接受才落库
 
-### 5. 端点总表
-
-完整清单（14 个路由）。`作用域` 是令牌至少要有的 scope；`可用性` 为 **501** 的接口本版本还没开放，
-调用会返回 `501 not_implemented`，重试无用。
-
-| 方法 | 路径 | 作用域 | 可用性 | 用途 |
-|---|---|---|---|---|
-| `GET` | `/v1/contract` | read | 可用（live） | 自描述：鉴权、端点清单、请求体、错误码与 `agent_brief` |
-| `GET` | `/v1/implementation` | read | 可用（live） | 本检出的实现报告：能力、实测数字、已知限制、做不到的事 |
-| `GET` | `/v1/whoami` | read | 可用（live） | 令牌范围、版本、库的计数 |
-| `GET` | `/v1/taxonomy` | read | 可用（live） | 分类树，含说明、种子数和文档数 |
-| `GET` | `/v1/vocabulary` | read | 可用（live） | 已有标签，以及 keyword / entity / label 等维度的取值 |
-| `GET` | `/v1/documents` | read | 可用（live） | 文档分页列表（`query` / `since` / `limit`） |
-| `GET` | `/v1/search?q=&mode=` | read | 可用（live） | 检索结果，`mode` 取 `hybrid` / `fts` / `vector`，带 `chunk_id` 与摘录 |
-| `GET` | `/v1/facets?dimension=` | read | 可用（live） | 某个维度的取值与文档数 |
-| `GET` | `/v1/suggestions?status=` | read | 可用（live） | 优化建议列表：`pending` / `accepted` / `rejected` / `implemented` |
-| `POST` | `/v1/suggestions` | annotate | 可用（live） | 提交一条优化建议；只进暂存区，不写库 |
-| `POST` | `/v1/annotations` | annotate | 501 | 提交批注（本版本未开放） |
-| `GET` | `/v1/documents/{id}` | read | 可用（live） | 单篇文档详情与 facets |
-| `GET` | `/v1/documents/{id}/related` | read | 可用（live） | 相关文档（标题检索的近似，不是关系索引） |
-| `POST` | `/v1/documents/{id}/annotations` | annotate | 501 | 给单篇文档提交批注（本版本未开放） |
-
-### 快速上手（最小调用顺序）
-
-```
-1. GET  /v1/contract       先读契约；端点、鉴权或写入格式不确定时以它为准
-2. GET  /v1/whoami         确认令牌 scope 与库规模
-3. GET  /v1/documents      拿文档 id（可加 query / since / limit）
-4. POST /v1/annotations    提交批注 —— 本版本返回 501，暂时跳过
-5. POST /v1/suggestions    提交一条优化建议（scope=annotate，先进暂存区）
-```
-
-`GET /v1/implementation` 是第 0 步的补充：想知道这个工具现在能做什么、实测数字、已知限制，
-以及建议该往哪儿提，先读它。
-
-### 6. 写入走审阅：先暂存，不直接改库
-
-这一阶段批注写入还没开放：`POST /v1/annotations` 返回 **501**。**任何权限的令牌都不能直接改正文**——
-`content` 能做的也只是「提案」，最终仍要你在「待审核变更」里逐条接受。
-
-`POST /v1/suggestions` 是**可用**的，但它同样只把建议放进暂存区（`staged_changes`，kind=`suggestion`）：
-在「优化建议」里接受后才写入 `optimization_suggestions`，拒绝则不写任何一行，并记住这条建议，
-下次不会再提。用 curl 提交一条：
+`POST /v1/suggestions` 只把建议放进暂存区（`staged_changes`，kind=`suggestion`）：在「优化建议」
+里接受后才写入 `optimization_suggestions`，拒绝则不写任何一行，并记住这条建议。
 
 ```bash
 curl -s -X POST -H "Authorization: Bearer $KB_API_TOKEN" \\
@@ -503,11 +466,18 @@ with urllib.request.urlopen(request, timeout=30) as response:
 接受一条才写一条；不勾选就不会改库。
 ```
 
-智能体让程序收下的东西（章节主题、分类建议、变更提案、新分类、优化建议）**全部先暂存**，
-在「待审核变更」里一条一条接受后才真正写入；拒绝的条目会被记住，不会反复出现。
-优化建议另有一个按状态查看的「优化建议 (N)」窗口，可以逐条接受 / 拒绝 / 标记已实现。
+### 4. 排错
 
-### 7. 不能发 HTTP 的智能体：还是文件收件箱
+| 现象 | 原因与处理 |
+|---|---|
+| 401 | 令牌缺失、过期或已吊销；重新创建并更新环境变量 |
+| 403 `insufficient_scope` | 令牌范围不够；`error.required_scope` 说缺哪一个，去设置里建更大的令牌 |
+| 404 | 文档 id 不存在，或路径拼错；先 `GET /v1/documents` 列表确认 |
+| 501 | 功能未开放（批注），重试无用 |
+| 503 `busy` | 后台正忙；按 `Retry-After` 重试 |
+| 连不上 | API 没启用，或端口变了：重读 `api.json` 并 `GET /v1/whoami` 试一下 |
+
+### 5. 不能发 HTTP 的智能体：还是文件收件箱
 
 有些 agent 只能读写文件。设置 → **导出任务包**，把目录交给它，让它只写一个
 `out\\result.json`；回界面在「智能体队列 → 收件箱」点「吸收结果」，条目同样先进暂存：

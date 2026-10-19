@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "tools" / "knowledge_base"))
 from knowledge_base.api_server import (  # noqa: E402
     API_VERSION,
     DISCOVERY_VERSION,
+    ROUTES,
     ApiServer,
     read_discovery,
 )
@@ -780,3 +781,70 @@ def test_two_concurrent_requests_are_served_by_different_threads(api) -> None:
 
     assert [result[0] for result in results] == [200, 200]
     assert all(result[2]["scope"] == "content" for result in results)
+
+
+# ------------------------------------------------------------------ one-call lookups & schema
+
+
+def test_answer_requires_a_query(api) -> None:
+    _token, plaintext = issue(api.store, scope="read")
+    status, _headers, error, _text = call(api.url, "/v1/answer", token=plaintext)
+    assert status == 400
+    assert error["error"]["code"] == "invalid_parameter"
+
+
+def test_answer_returns_the_best_hit_and_the_ids_to_quote(api) -> None:
+    """The whole point of the endpoint: one call, and the answer already cites its chunk."""
+    _token, plaintext = issue(api.store, scope="read")
+    status, _headers, payload, _text = call(
+        api.url, "/v1/answer?q=deploy&mode=hybrid&limit=2", token=plaintext
+    )
+    assert status == 200
+    assert payload["count"] == 2
+    best = payload["best"]
+    assert best["document_id"] == 1
+    assert best["chunk_id"] == 10
+    assert best["title"] == "Doc One"
+    assert len(best["excerpt"]) <= 400, "the answer must stay an excerpt, not a body"
+    assert "/v1/documents/1" in payload["next"]
+
+
+def test_vocabulary_accepts_limit_as_the_uniform_parameter(api) -> None:
+    """``top`` was the odd one out; ``limit`` now works and the old name still does."""
+    _token, plaintext = issue(api.store, scope="read")
+    status, _headers, payload, _text = call(api.url, "/v1/vocabulary?limit=7", token=plaintext)
+    assert status == 200
+    assert payload["top"] == 7
+    status, _headers, legacy, _text = call(api.url, "/v1/vocabulary?top=3", token=plaintext)
+    assert status == 200
+    assert legacy["top"] == 3
+
+
+def test_openapi_describes_every_route_the_server_serves(api) -> None:
+    _token, plaintext = issue(api.store, scope="read")
+    status, _headers, spec, _text = call(api.url, "/v1/openapi.json", token=plaintext)
+    assert status == 200
+    assert spec["openapi"].startswith("3.1")
+    assert "bearerAuth" in spec["components"]["securitySchemes"]
+
+    paths = spec["paths"]
+    for route in ROUTES:
+        assert route.template in paths, f"{route.template} missing from the schema"
+        assert route.methods[0].lower() in paths[route.template]
+        operation = paths[route.template][route.methods[0].lower()]
+        assert operation["x-scope"] == route.scope
+        assert operation["x-group"] in {"read", "write", "planned"}
+        if not route.implemented:
+            assert operation["deprecated"] is True
+            assert "501" in operation["responses"]
+
+
+def test_answer_and_openapi_are_absent_from_the_documented_workflow(api) -> None:
+    """The contract workflow stays the deliberate 8-step path; the shortcuts are documented but
+    must not renumber it (the order is a contract of its own, asserted elsewhere)."""
+    _token, plaintext = issue(api.store, scope="read")
+    status, _headers, payload, _text = call(api.url, "/v1/contract", token=plaintext)
+    assert status == 200
+    paths = [entry["path"] for entry in payload["workflow"]]
+    assert "/v1/answer" not in paths
+    assert "/v1/openapi.json" not in paths
