@@ -1,7 +1,7 @@
 # TODO — 现状、待办与验收标准
 
 > 本文件是交接用的单一事实来源。更新时请保留"验收标准"，删掉条目时要写明原因。
-> 最近一次更新：见本文件所在提交。
+> 最近一次核对：`d111fe3`（2026-10-19）。按本检出代码、远端 CI 与 Release 逐条核实，过期条目已删除，原因见文末附录。
 
 ## 0. 怎么验证（先看这一节）
 
@@ -11,44 +11,17 @@
 
 # 串行对照（排查并发问题时用）
 .\.venv\Scripts\python.exe -m pytest tests -q --no-header -n0
-
-# 只在 HEAD + 自己改的文件里跑（避免别人未提交的改动污染结论）
-powershell -NoProfile -ExecutionPolicy Bypass -File ..\_bootstrap\verify-own.ps1 `
-  -Label <名字> -Include <自己改的文件,逗号分隔>
-
-# 跑任何会开窗口的脚本（保证跑完零残留）
-powershell -NoProfile -ExecutionPolicy Bypass -File ..\_bootstrap\run-verified.ps1 `
-  -Script <脚本绝对路径> -Label <名字>
 ```
 
+注意：`.venv` 已建立（Python 3.13 + `requirements.txt`）；重建时用 `python -m venv .venv` 后装依赖。
+注意：测试还需要 `pip install -e .` —— `tests/test_catalog.py` 直接 `import effect_tools`，只装 requirements 会收集失败。
 注意：`-p no:xdist` **不能用**——`pyproject.toml` 的 `addopts` 里有 `-n auto`，禁用 xdist 后 `-n` 会变成非法参数。串行请用 `-n0`。
 
-## 1. 进行中（子代理，文件互不重叠）
+## 1. 清理项
 
-| 任务 | 交付物 | 验收标准 |
-|---|---|---|
-| 中文语料基准（回答"模型值不值"） | `tests/fixtures/zh-docs/`（10 篇原创中文文档）+ 基准测试 | 10 个可手工核对的查询；三模式 recall@5 / precision@5 / 延迟；导入耗时（带/不带嵌入）；失败案例逐条列出 |
-| 用例看护 | `tests/test_suite_guard.py` + 仓库外 `check-suite-parallel.ps1` | 能抓到：用例数下降、无理由跳过、文件不再被收集、`--dist loadfile` 被移除；串并行差异脚本退出码非零 |
-| 优化建议闭环 | `/v1/implementation`、`/v1/suggestions`、`optimization_suggestions` 表、界面 | 建议只进暂存区，接受才落库；拒绝不重复提；`read` 令牌 403 |
-| 帮助导航树 | `ui/help.py` + 新测试 | 两级树（章节 + `##/###`）；筛选；键盘；**`help_jump` 兼容层不破**；卡片数==围栏数、复制逐字节相等 |
-
-## 2. 已提交、尚未推送
-
-| 提交 | 内容 |
-|---|---|
-| `0febb1f` | 审计顺序修复：`_record_audit` 移到 `_send` 之前（并行下真实竞态）+ 两个结构化测试的确定性修复 |
-| `d8349bb` | 并行测试默认：`-n auto --dist loadfile`，`-n0` 逃生口；561 项 71 秒（原 146–172 秒） |
-
-## 3. 清理项（收工后一次做完）
-
-- [ ] 仓库内的 `_bootstrap/` 移到工作区（`C:\...\toolcode\_bootstrap`），**不得进提交**
 - [ ] `tests/conftest.py` 归属确认；无人认领则删除（未引用的 conftest 只带来隐式行为）
-- [ ] `tests/test_knowledge_base_split.py` 的改动归属确认
-- [ ] 根目录 `tmp*` 残留目录清理
-- [ ] `tests/test_suite_guard.py` 的 `SyntaxWarning: invalid escape '\_'`（docstring 改为 raw string）
-- [ ] 上述落地后按最终 HEAD 重打本地安装包
 
-## 4. 产品路线
+## 2. 产品路线
 
 ### P1 — 实体与关系（数据层）
 
@@ -80,34 +53,47 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ..\_bootstrap\run-verified.p
 ### 导入即建库
 
 - 导入后自动分析（已完成）
-- 聚类出候选分类 + 命名（可用 agent）
-- 带弃权门控的自动归档；首次建库人工确认一遍
+- 聚类出候选分类 + 命名（可用 agent）——未做
+- 带弃权门控的自动归档；首次建库人工确认一遍——未做
 
 ### 帮助文档
 
-- 「结构化数据怎么看」章节（当前/已取代、出处、合并实体）
-- 端点总表与快速上手（进行中）
+- 「结构化数据怎么看」章节（当前/已取代、出处、合并实体）——未做
 
-## 5. 待决定
+## 3. 待决定
 
 | 事项 | 说明 |
 |---|---|
-| 是否推送 | 本地领先远端 2 个提交；推送会触发 CI（CI 上的红是旧提交 `5a0345e`，本地已修但未实跑确认） |
-| 模型去留 | 等中文基准数字：保持可选 / 换多语模型 / 从默认包移除（影响 +41 MB 与约 50 秒导入） |
-| 是否恢复线上构建修理 | CI 绿 → release 才产出两个安装包；当前远端产物仍是 `97395eb`（10 月 9 日） |
+| 模型去留 | 中文基准已出（10 查询三模式 recall@5 均 9/10、P@5 0.51–0.54；带嵌入导入 1.63 s / 10 篇），据此在"保持可选 / 换多语模型 / 从默认包移除"之间决定（影响 +41 MB 与导入耗时） |
 
-## 6. 已知风险
+## 4. 已知风险
 
-1. **远端 Release 产物过期**：最新安装包对应 10 月 9 日的代码，与当前差距很大
-2. **`/v1/annotations` 仍是 501**：agent 只能提建议/暂存，不能直接写批注
-3. **`document_relations` 不存在**：关系类条目无处可存（P1 补）
-4. **结构化显示的可信度**：`source` 已随 v9 补进 `document_facets`，但界面渲染结果尚未逐一目视确认
-5. **本地安装包早于最近 2 个提交**：需要重打
+1. **`/v1/annotations` 仍是 501**：agent 只能提建议/暂存，不能直接写批注
+2. **`document_relations` 不存在**：关系类条目无处可存（P1 补）
+3. **结构化显示的可信度**：`source` 已随 v9 补进 `document_facets`，但界面渲染结果尚未逐一目视确认
 
-## 7. 协作约定（血泪教训）
+## 5. 协作约定（血泪教训）
 
 1. **一个文件一个写入者**；同一文件出现来源不明的改动时，先停手确认
 2. **改之前先读**：本仓库已多次因"盲替换"引入过 `for`/`if` 关键字丢失、`==` 写成 `!=`、互斥断言等事故
 3. 改完**立即做解析/AST 检查**，不要只看"命令退出码为 0"
-4. 并行验证用 `verify-own.ps1`；开窗口用 `run-verified.ps1`（它断言零残留）
+4. 并行验证用 `verify-own.ps1`；开窗口用 `run-verified.ps1`（它断言零残留）。**本检出没有这两个脚本**，见 §0 的说明
 5. 提交**按批次分**，不要一次 `git add -A` 混入多个不相关改动
+
+## 附录：本次删除的过期条目与原因（2026-10-19，核对于 `d111fe3`）
+
+| 原条目 | 删除原因 |
+|---|---|
+| §1 进行中：中文语料基准 / 用例看护 / 优化建议闭环 / 帮助导航树 | 四项均已落地：`tests/test_knowledge_base_zh_benchmark.py`（10 篇原创中文文档 + 10 查询实测表）、`tests/test_suite_guard.py`、`ops/optimization.py` 与 `ui/optimization.py`、`ui/help.py` 两级树；改动落在 `b0eb084`…`d111fe3` 之间 |
+| §2 已提交、尚未推送（`0febb1f`、`d8349bb`） | 本检出无这两个对象；`main` 与 `origin/main` 已同步于 `d111fe3`，工作区干净 |
+| §3 `_bootstrap/` 移到仓库外 | 仓库内与工作区均无 `_bootstrap/`，无可清理 |
+| §3 `tests/test_knowledge_base_split.py` 的改动归属确认 | 工作区干净，该文件已随上游提交入库，没有待确认的未提交改动 |
+| §3 根目录 `tmp*` 残留 | 根目录无 `tmp*` 目录 |
+| §3 `test_suite_guard.py` 的 `SyntaxWarning: invalid escape '\_'` | 文件中已无该写法 |
+| §3 按最终 HEAD 重打本地安装包 | Release `main-34-d111fe3` 已产出（2026-10-18 23:35），对应当前 HEAD |
+| §4 帮助文档「端点总表与快速上手（进行中）」 | 已完成：`help.py`「### 5. 端点总表」 |
+| §5 待决定：是否推送 | 已推送：`main` 与 `origin/main` 同步，无本地领先提交 |
+| §5 待决定：是否恢复线上构建修理 | CI 对 `d111fe3` 连续绿（Main Branch CI 2m39s、Build and Release 12m15s），Release 正常产出 |
+| §6 风险 1：远端 Release 产物过期 | 最新 Release 即当前 HEAD |
+| §6 风险 5：本地安装包早于最近 2 个提交 | 同上，已随 `d111fe3` 重打 |
+| §0 `..\_bootstrap\verify-own.ps1`、`run-verified.ps1` 用法 | 脚本不在本检出，也不在工作区；保留会误导，改用 pytest 命令（需要时自行重建） |
