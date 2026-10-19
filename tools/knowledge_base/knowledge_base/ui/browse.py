@@ -59,6 +59,7 @@ from knowledge_base.ui.constants import (
     SEARCH_MODES,
     _format_mtime,
 )
+from knowledge_base.ui.panels import fit_annotation_column
 
 #: How many documents one tree query may return. The leaves are a navigation aid, not a replacement
 #: for the middle list, so a very large category is capped rather than shipped whole.
@@ -259,14 +260,17 @@ class BrowseMixin:
             item = QTreeWidgetItem([self._tree_document_label(document), ""])
             item.setData(0, ROLE_KIND, "document")
             item.setData(0, ROLE_ID, document_id)
-            if collection_id is not None:
-                note = membership_note(document_id, collection_id)
-                if note:
-                    item.setText(1, note)
-                    item.setForeground(1, QBrush(QColor(TREE_ANNOTATION_COLOR)))
-                    item.setFont(1, annotation_font)
+            note = membership_note(document_id, collection_id) if collection_id is not None else ""
+            if note:
+                # The whole note stays in the item: the 112 px column only decides where Qt
+                # elides it, and the tooltip repeats it for a hover. Clipping the text itself
+                # would hide the second category from anything that reads the model (tests,
+                # accessibility, copy).
+                item.setText(1, note)
+                item.setForeground(1, QBrush(QColor(TREE_ANNOTATION_COLOR)))
+                item.setFont(1, annotation_font)
             item.setToolTip(0, document_tooltip(document, collection_id))
-            item.setToolTip(1, item.text(1))
+            item.setToolTip(1, note or item.text(1))
             parent.addChild(item)
             self._tree_document_index.setdefault(document_id, document)
 
@@ -355,6 +359,10 @@ class BrowseMixin:
             add_document(recent, document, None)
         recent.setExpanded(want_expanded(("recent", None), True))
         self._tree_known_keys.add(("recent", None))
+
+        # The annotation column is sized from these rows: no note anywhere means the title gets
+        # the whole panel (the screenshot's 150 px cap was reserved for an empty column).
+        fit_annotation_column(self.tree)
 
         moved = self._select_scope(previous, previous_kind)
         landed = self.tree.currentItem()

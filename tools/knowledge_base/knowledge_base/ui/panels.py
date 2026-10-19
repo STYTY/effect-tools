@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -35,6 +36,7 @@ from PySide6.QtWidgets import (
     QTextBrowser,
     QTextEdit,
     QTreeWidget,
+    QTreeWidgetItemIterator,
     QVBoxLayout,
     QWidget,
 )
@@ -408,6 +410,62 @@ class _WrappingLabel(QLabel):
         self.updateGeometry()
 
 
+#: Width of the muted "也属于 …" column. Fixed rather than measured from the contents: the
+#: annotation is 8 pt, so 112 px shows the common "也属于 运维" whole and only long paths elide
+#: inside it - while the title keeps 200+ px even at the 240 px minimum panel.
+TREE_ANNOTATION_COLUMN_PX = 112
+
+
+def configure_tree_columns(tree: QTreeWidget) -> None:
+    """Give the title column the panel width and keep the annotation column hugging its text.
+
+    ``setColumnWidth(0, 150)`` used to be a hard cap: every title longer than ~ten glyphs elided
+    (``S7-1500 冗余…`` in the 1344 px window) while the unused width went to the empty annotation
+    column, because ``setStretchLastSection(True)`` stretched that one instead. Stretching the
+    title and fixing the annotation width is what makes the ellipsis disappear; the column count
+    and the two-column layout stay exactly as they were.
+    """
+    header = tree.header()
+    header.setStretchLastSection(False)
+    header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+    header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+    tree.setColumnWidth(1, TREE_ANNOTATION_COLUMN_PX)
+
+
+def _walk_tree_items(tree: QTreeWidget):
+    """Every item in ``tree``, depth first - the model, not the visible rows."""
+    iterator = QTreeWidgetItemIterator(tree)
+    while iterator.value() is not None:
+        yield iterator.value()
+        iterator += 1
+
+
+def fit_annotation_column(tree: QTreeWidget) -> int:
+    """Size the annotation column to what is actually in it: hidden when no row has a note.
+
+    The screenshot that started this showed a 150 px title cap while every visible row had an
+    *empty* annotation column - the reserved width was pure loss. Measuring the real notes gives
+    the title the whole panel when there is nothing to annotate, and spends at most
+    ``TREE_ANNOTATION_COLUMN_PX`` when there is.
+    """
+    has_note = False
+    widest = 0
+    for item in _walk_tree_items(tree):
+        text = item.text(1)
+        if text:
+            has_note = True
+            widest = max(widest, QFontMetrics(item.font(1)).horizontalAdvance(text))
+    if not has_note:
+        tree.setColumnHidden(1, True)
+        return 0
+    tree.setColumnHidden(1, False)
+    # ``max(..., 60)`` keeps a sane column even where the font reports no advance for the glyphs
+    # (a headless runner without a CJK fallback): the note exists, so the column must too.
+    width = min(max(widest + 10, 60), TREE_ANNOTATION_COLUMN_PX)
+    tree.setColumnWidth(1, width)
+    return width
+
+
 class CollectionTree(QTreeWidget):
     """Tree that accepts document drops from the result list and internal moves.
 
@@ -723,12 +781,11 @@ class PanelsMixin:
         self.tree.setObjectName("tree")
         self.tree.setHeaderHidden(True)
         # Two columns, both headerless: the label, and the muted 也属于 annotation that makes a
-        # document's second category visible on the row itself instead of only in a tooltip. The
-        # first column keeps its width so a long document title elides instead of pushing the
-        # annotation out of the 320 px column.
+        # document's second category visible on the row itself instead of only in a tooltip.
+        # ``configure_tree_columns`` stretches the label and measures the annotation, so the title
+        # uses the panel's width instead of stopping at a fixed 150 px.
         self.tree.setColumnCount(2)
-        self.tree.header().setStretchLastSection(True)
-        self.tree.setColumnWidth(0, 150)
+        configure_tree_columns(self.tree)
         self.tree.setToolTip(
             "一份可浏览的目录：分类、标签与最近查看都在同一棵树里。\n"
             "文档是叶子节点，点开即读；把文档拖到分类上即可归类。"

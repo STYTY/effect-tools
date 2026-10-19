@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -32,12 +32,17 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
+    QScrollArea,
     QSpinBox,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -145,8 +150,27 @@ class SettingsDialog(QDialog):
         super().__init__(window)
         self.window = window
         self.setWindowTitle("设置")
-        self.setMinimumWidth(560)
-        layout = QVBoxLayout(self)
+        # The dialog used to be one tall column of panels with no scroll area: six sections stacked
+        # past ~1700 px, so on a 1080p screen 投递文件夹 / 维护 / 关闭 sat below the bottom edge and
+        # could not be reached at all. Left navigation plus a scrollable page per section keeps every
+        # control reachable down to the 720x480 floor.
+        self.setMinimumSize(800, 480)
+        self.resize(self._preferred_size())
+        self._page_titles: list[str] = []
+        shell = QHBoxLayout(self)
+        shell.setContentsMargins(12, 12, 12, 12)
+        shell.setSpacing(12)
+        self.nav = QListWidget()
+        self.nav.setObjectName("settingsNav")
+        self.nav.setFixedWidth(156)
+        self.nav.setToolTip("设置分区；也可以用 ↑/↓ 键切换。")
+        self.nav.currentRowChanged.connect(self._on_nav_changed)
+        shell.addWidget(self.nav)
+        right = QVBoxLayout()
+        right.setSpacing(8)
+        shell.addLayout(right, 1)
+        self.pages = QStackedWidget()
+        right.addWidget(self.pages, 1)
 
         # ---- model ------------------------------------------------------
         model_box = QFrame()
@@ -155,9 +179,17 @@ class SettingsDialog(QDialog):
         form.setContentsMargins(14, 12, 14, 12)
 
         self.model_combo = QComboBox()
+        # The item labels carry the model id, licence and size, which is ~600 px of text. The
+        # combo's default minimum is the widest item, so it alone made the model page 774 px wide;
+        # the list still shows the full labels, the closed box may elide.
+        self.model_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.model_combo.setMinimumContentsLength(12)
         for spec in MODEL_CATALOG:
             self.model_combo.addItem(f"{spec.label} · {spec.license} · {spec.size_gb:.2f} GB", spec.model_id)
         self.status_value = QLabel("查询中…")
+        self.status_value.setWordWrap(True)
         self.cache_value = QLabel("-")
         self.cache_value.setWordWrap(True)
         self.dir_value = QLabel("-")
@@ -173,7 +205,6 @@ class SettingsDialog(QDialog):
         form.addRow("下载源（按顺序）", self.source_value)
         form.addRow("预置模型", self.preset_value)
 
-        buttons = QHBoxLayout()
         self.load_button = QPushButton("一键加载模型")
         self.load_button.setObjectName("primaryButton")
         self.load_button.clicked.connect(self._load_model)
@@ -183,11 +214,17 @@ class SettingsDialog(QDialog):
         self.export_button.clicked.connect(self._export_offline)
         self.dir_button = QPushButton("更改模型目录…")
         self.dir_button.clicked.connect(self._choose_dir)
-        for widget in (self.load_button, self.offline_button, self.export_button, self.dir_button):
-            buttons.addWidget(widget)
-        buttons.addStretch()
+
+        # Two rows of two: four buttons in one row made this page 774 px wide, which is wider
+        # than the dialog's minimum and showed up as a clipped right edge in the pane.
+        buttons = QGridLayout()
+        buttons.setContentsMargins(0, 0, 0, 0)
+        for index, widget in enumerate(
+            (self.load_button, self.offline_button, self.export_button, self.dir_button)
+        ):
+            buttons.addWidget(widget, index // 2, index % 2)
         form.addRow("", self._wrap(buttons))
-        layout.addWidget(model_box)
+        self._add_page("模型", model_box)
 
         # ---- backend ----------------------------------------------------
         backend_box = QFrame()
@@ -216,7 +253,7 @@ class SettingsDialog(QDialog):
         backend_form.addRow("后端进程", self.backend_value)
         backend_form.addRow("数据库", self.db_value)
         backend_form.addRow("", self._wrap(db_actions))
-        layout.addWidget(backend_box)
+        self._add_page("后端", backend_box)
 
         # ---- agent bridge ----------------------------------------------
         agent_box = QFrame()
@@ -302,7 +339,7 @@ class SettingsDialog(QDialog):
         agent_form.addRow("", queue_path_row)
         agent_form.addRow("", queue_row)
         agent_form.addRow("导入之后", self.auto_analyze_check)
-        layout.addWidget(agent_box)
+        self._add_page("智能体", agent_box)
 
         # ---- agent access (智能体访问) ----------------------------------
         # The whole point of the API: hand an external agent a credential and let it read the
@@ -395,11 +432,19 @@ class SettingsDialog(QDialog):
         self.api_plaintext_copy = QPushButton("复制令牌")
         self.api_plaintext_copy.setEnabled(False)
         self.api_plaintext_copy.clicked.connect(self._copy_api_plaintext)
+        self.api_bundle_copy = QPushButton("复制接入包")
+        self.api_bundle_copy.setToolTip(
+            "一次复制地址、令牌、提示词和三条可直接运行的命令，粘给智能体即可对接。\n"
+            "令牌明文只存在于刚创建的这一屏；关闭设置后无法再复制。"
+        )
+        self.api_bundle_copy.setEnabled(False)
+        self.api_bundle_copy.clicked.connect(self._copy_api_bundle)
         plain_row = QWidget()
         plain_row.setLayout(QHBoxLayout())
         plain_row.layout().setContentsMargins(0, 0, 0, 0)
         plain_row.layout().addWidget(self.api_plaintext, 1)
         plain_row.layout().addWidget(self.api_plaintext_copy)
+        plain_row.layout().addWidget(self.api_bundle_copy)
         self.api_plaintext_warning = QLabel(
             "令牌只显示这一次，请立即复制保存；关闭本窗口后将无法再次查看。"
             "数据库里只保存它的 SHA-256 摘要。"
@@ -440,7 +485,7 @@ class SettingsDialog(QDialog):
         api_form.addRow(self.api_plaintext_box)
         api_form.addRow("已创建令牌", self.api_table)
         api_form.addRow("最近访问", self.api_audit_value)
-        layout.addWidget(api_box)
+        self._add_page("接口访问", api_box)
 
         # ---- periodic scan (定时扫描) -----------------------------------
         # Nothing here starts a timer: the scanner runs in the worker and the window owns the timer
@@ -551,7 +596,7 @@ class SettingsDialog(QDialog):
         self._filling_watch = False
 
         watch_form.addRow("", watch_row)
-        layout.addWidget(watch_box)
+        self._add_page("定时扫描", watch_box)
 
         #: Last ``watch_status`` reply. The panel follows every scanner reply the window receives -
         #: its own requests and the timer's passes alike - because the reply carries the numbers this
@@ -576,18 +621,57 @@ class SettingsDialog(QDialog):
             button.clicked.connect(lambda _checked=False, operation=op: self._run_maintenance(operation))
             row.addWidget(button)
         row.addStretch()
-        layout.addWidget(maintenance)
+        self._add_page("维护", maintenance)
 
         close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         close.rejected.connect(self.reject)
         close.accepted.connect(self.accept)
-        layout.addWidget(close)
+        right.addWidget(close)
 
     @staticmethod
     def _wrap(inner) -> QWidget:
         holder = QWidget()
         holder.setLayout(inner)
         return holder
+
+    def _preferred_size(self) -> QSize:
+        """A size derived from the screen, not a fixed one that overflows a small panel."""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return QSize(900, 640)
+        available = screen.availableGeometry()
+        width = min(900, max(800, int(available.width() * 0.85)))
+        height = min(700, max(480, int(available.height() * 0.85)))
+        return QSize(width, height)
+
+    def _add_page(self, title: str, widget: QWidget) -> None:
+        """Add one scrollable page and its navigation entry, in call order.
+
+        Each section keeps its panel styling, but lives in its own scroll area: a page taller than
+        the dialog scrolls instead of pushing the close button off the screen.
+        """
+        heading = QLabel(title)
+        heading.setObjectName("sectionLabel")
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 10, 0)
+        body_layout.setSpacing(10)
+        body_layout.addWidget(heading)
+        body_layout.addWidget(widget)
+        body_layout.addStretch(1)
+        page = QScrollArea()
+        page.setObjectName("settingsPage")
+        page.setWidgetResizable(True)
+        page.setFrameShape(QFrame.Shape.NoFrame)
+        page.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        page.setWidget(body)
+        self.pages.addWidget(page)
+        self.nav.addItem(QListWidgetItem(title))
+        self._page_titles.append(title)
+
+    def _on_nav_changed(self, index: int) -> None:
+        if 0 <= index < self.pages.count():
+            self.pages.setCurrentIndex(index)
 
     def refresh(self, status: dict, stats: dict, backend_alive: bool, pid: int | None) -> None:
         loaded = bool(status.get("loaded"))
@@ -790,6 +874,7 @@ class SettingsDialog(QDialog):
         self.api_plaintext.setText(plaintext)
         self.api_plaintext_box.setVisible(True)
         self.api_plaintext_copy.setEnabled(True)
+        self.api_bundle_copy.setEnabled(True)
         self.api_name.clear()
         self.api_plaintext.setFocus()
         self.api_plaintext.selectAll()
@@ -801,6 +886,7 @@ class SettingsDialog(QDialog):
         self.api_plaintext.setText("")
         self.api_plaintext_box.setVisible(False)
         self.api_plaintext_copy.setEnabled(False)
+        self.api_bundle_copy.setEnabled(False)
 
     def _render_api_status(self, status: dict) -> None:
         """Fill the switch, the URL and the counters from an ``api_status`` reply."""
@@ -922,6 +1008,40 @@ class SettingsDialog(QDialog):
             return
         QApplication.clipboard().setText(text)
         self.window.statusBar().showMessage("令牌已复制到剪贴板；请妥善保管。", 8000)
+
+    def _copy_api_bundle(self) -> None:
+        """One paste for the agent: URL, token, a prompt line and three ready-to-run commands.
+
+        Deliberately short - the long-form contract stays at ``/v1/contract`` and its one-page
+        ``agent_brief``.  This bundle only removes the four manual steps: read ``api.json``, copy
+        the address, copy the token, write the first request.
+        """
+        token = self.api_plaintext.text().strip()
+        url = self.api_url_value.text().strip()
+        if not token or not url.startswith("http"):
+            self.window.statusBar().showMessage("先创建令牌并确认 API 地址，再复制接入包。", 8000)
+            return
+        text = "\n".join(
+            (
+                "你在使用本机「效应工具」知识库 HTTP API（只读范围即可查资料）。",
+                f"地址：{url}",
+                f"令牌：{token}",
+                f"请求头：Authorization: Bearer {token}",
+                "",
+                "# 1) 读契约（可读版）：端点、限制和 agent_brief 都在这里",
+                f'curl -s -H "Authorization: Bearer {token}" "{url}/v1/contract?format=markdown"',
+                "",
+                "# 2) 查资料：一次拿到最佳命中、摘录和出处 id",
+                f'curl -s -H "Authorization: Bearer {token}" "{url}/v1/answer?q=回滚&limit=3"',
+                "",
+                "# 3) 机器可读的接口描述（OpenAPI 3.1，function calling / MCP 可直接用）",
+                f"{url}/v1/openapi.json",
+                "",
+                "引用时带上 document_id 与 chunk_id；写入只能提交建议，先进暂存区由用户审阅。",
+            )
+        )
+        QApplication.clipboard().setText(text)
+        self.window.statusBar().showMessage("接入包已复制：地址 + 令牌 + 三条命令。", 10000)
 
     def watch_folder_value(self) -> str:
         return self.watch_folder.text().strip()
