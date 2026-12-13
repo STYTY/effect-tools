@@ -1,58 +1,14 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-build/
-dist/
-.eggs/
-*.egg-info/
-.installed.cfg
-*.egg
+# 构建产物
+/target
+/dist
+/gen
 
-# Virtual environments
-.venv/
-venv/
-ENV/
-env/
+# EROFS 运行库由 scripts/fetch_erofs_runtime.ps1 下载，不随仓库分发
+/resources/bin/*
+!/resources/bin/README.md
 
-# Tooling
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-htmlcov/
-
-# IDEs
-.vscode/
-.idea/
-
-# OS files
-.DS_Store
-Thumbs.db
-
-# Logs and local data
-*.log
-*.sqlite3
-*.db
-.local/
-
-# PyInstaller
-*.spec
-
-# Download cache
-/tools/erofs_parser/vendor/
-/tools/erofs_parser/bin/
-/release/
-/installer/output/
-
-# Test scratch directories created inside the checkout
-pytest-of-*/
-.e2e/
-
-
-# Scratch directories produced by build/verification runs
-model-cache/
-/tmp*/
-
+# 本地测试留下的东西
+/target/test-tmp
+/target/e2e
+/target/ui-data
+/target/smoke-data

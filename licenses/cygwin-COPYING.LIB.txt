@@ -1,6 +1,0 @@
-GNU LESSER GENERAL PUBLIC LICENSE
-Version 3, 29 June 2007
-
-The bundled Cygwin runtime DLLs are subject to Cygwin/GPL/LGPL runtime licensing terms. See https://cygwin.com/licensing.html for current licensing details.
-
-The local release folder includes the downloaded COPYING.LIB text used for packaging.

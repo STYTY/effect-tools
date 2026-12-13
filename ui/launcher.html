@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>effect-tools 工具箱</title>
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <div class="launcher">
+      <main class="content">
+        <header class="header card">
+          <div>
+            <h1 id="pageTitle">全部工具</h1>
+            <p class="summary">各工具以独立程序方式启动，可从右侧切换分类。</p>
+          </div>
+          <div class="header-actions">
+            <button id="importBtn">导入工具…</button>
+            <button id="aboutBtn">关于</button>
+            <button id="refreshBtn">刷新</button>
+          </div>
+        </header>
+        <section id="grid" class="grid" aria-label="工具列表"></section>
+      </main>
+
+      <aside class="sidebar">
+        <div class="app-name">菜单</div>
+        <div class="app-subtitle">effect-tools</div>
+        <nav id="categories" class="categories" aria-label="分类"></nav>
+        <div class="sidebar-footer">本地可执行工具</div>
+      </aside>
+    </div>
+
+    <div class="statusbar" id="status" role="status">就绪</div>
+
+    <!-- 导入工具 -->
+    <div class="overlay" id="importOverlay">
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="importTitle">
+        <h2 id="importTitle">导入工具</h2>
+        <p>导入外部工具，无需修改源码。支持 .exe、.zip 压缩包，或包含入口文件的文件夹。</p>
+        <p class="hint">
+          检测规则：.exe 本身即入口；压缩包和文件夹在根目录找 *.exe，否则找 __main__.py。
+        </p>
+        <div class="source-row">
+          <input id="importSource" readonly placeholder="尚未选择文件或文件夹" />
+          <button id="importFileBtn">选择文件…</button>
+          <button id="importFolderBtn">选择文件夹…</button>
+        </div>
+        <p class="hint">检测到的入口：</p>
+        <ul id="importCandidates" class="candidates"></ul>
+        <div class="dialog-note" id="importNote"></div>
+        <div class="dialog-error" id="importError"></div>
+        <div class="dialog-actions">
+          <button id="importCancel">取消</button>
+          <button id="importConfirm" class="primary" disabled>导入</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 关于 -->
+    <div class="overlay" id="aboutOverlay">
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="aboutTitle">
+        <h2 id="aboutTitle">关于</h2>
+        <div id="aboutName"></div>
+        <div class="hint" id="aboutVersion"></div>
+        <p id="aboutLicense"></p>
+        <p class="hint">第三方组件声明（节选自 THIRD_PARTY_NOTICES.md）：</p>
+        <pre class="notices" id="aboutNotices"></pre>
+        <div class="dialog-actions">
+          <button id="aboutClose" class="primary">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 通用确认 -->
+    <div class="overlay" id="confirmOverlay">
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+        <h2 id="confirmTitle">确认</h2>
+        <p id="confirmMessage"></p>
+        <div class="dialog-actions">
+          <button id="confirmCancel">取消</button>
+          <button id="confirmOk" class="primary">确定</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="launcher.js"></script>
+  </body>
+</html>

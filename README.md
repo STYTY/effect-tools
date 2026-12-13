@@ -1,327 +1,242 @@
-# effect-tools
+# effect-tools（Rust + Tauri 重写版）
 
-A PySide6 desktop toolbox for Windows, in the compact Chinese utility-suite style: tool cards in the main area, a category menu on the right, and each tool launched as its own standalone program (`启动` starts it). The launcher is deliberately thin — it locates an executable next to itself, starts it in its own process, and stays out of the way. The heavier workflows (EROFS image extraction, tray reminders, a local Markdown knowledge base) live in the sub-tools, not in the launcher.
+Windows 桌面工具箱，中文「工具集」风格：主区是工具卡片，右侧是分类菜单，每个工具在自己的进程里运行。
+本仓库是原 PySide6 版 `effect-tools` 的 Rust + Tauri v2 重写：保留启动器、EROFS 解析器、提醒工具，
+知识库（Markdown 索引、混合检索、智能体收件箱）整体裁剪，并新增了 **SKILL 管理器**。
 
-## What is in the box
+- 一个可执行文件：`effect-tools.exe`
+- 四个形态：不带参数是启动器；`--tool erofs-parser`、`--tool reminder-tool`、`--tool skill-manager` 分别是另外三个工具
+- 启动器点「启动」时用 `--tool` 拉起**自己的新进程**，因此各工具仍然独立，一个崩溃不影响另一个
 
-| Tool | What it does | Started as |
-| --- | --- | --- |
-| Launcher | Tool cards by category (`全部 / 文件解析 / 提醒 / 知识库`), launches each tool as a separate process | `effect-tools.exe` |
-| EROFS 解析器 | Unpacks EROFS `.img` images through `fsck.erofs` plus the bundled Cygwin runtime | `tools/erofs_parser/erofs-parser.exe` |
-| 提醒工具 | Stores multiple reminders, individual complete/reopen/delete, flashes the tray icon when due, exits from the window or the tray menu | `tools/reminder/reminder-tool.exe` |
-| 知识库 | Indexes Markdown locally and searches it by keyword, by meaning, or both; browses and reads documents; categories, review-gated content, agent inbox | `tools/knowledge_base/knowledge-base.exe` |
+![启动器](docs/launcher.png)
 
-The four executables ship as one portable tree: the launcher is the only `.exe` in the tree root, and each tool sits in its own folder under `tools/`. That layout is also what the launcher looks for, so a copied folder keeps working.
-
-## Status and requirements
-
-Windows. The Python package declares `requires-python = ">=3.10"` and depends on `PySide6>=6.7` ([pyproject.toml](pyproject.toml)); CI builds and tests on Python 3.12. Building the installers additionally needs PyInstaller (`pip install -e ".[build]"`) and, for the installer step, [NSIS](https://nsis.sourceforge.io/) (`makensis.exe` on `PATH` or in the default install locations). The repository's working environment is pinned in [requirements.txt](requirements.txt).
-
-There are **220 tests** in this checkout (`pytest tests -q` → `220 passed`).
-
-## Run from source
+## 快速开始
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -e .
-effect-tools
+# 开发运行（自动编译、修正完整性标签、后台启动）
+.\scripts\dev_run.ps1
+.\scripts\dev_run.ps1 -ToolArgs @("--tool","erofs-parser")
+.\scripts\dev_run.ps1 -ToolArgs @("--tool","reminder-tool")
+.\scripts\dev_run.ps1 -ToolArgs @("--tool","skill-manager")
+
+# 测试
+cargo test                      # 44 个单元测试，无需界面
+
+# 打包（测试 + release 构建 + 装配到 dist\effect-tools）
+.\scripts\fetch_erofs_runtime.ps1   # 首次：下载 fsck.erofs.exe + Cygwin 运行库
+.\scripts\build_release.ps1
+
+# 再打一个 NSIS 安装包（需要 NSIS 3.x，默认找 PATH 或 Program Files）
+.\scripts\build_installer.ps1
 ```
 
-`pip install -e .` installs the launcher only, and gives you the `effect-tools` console script (entry point `effect-tools = "effect_tools.main:main"`). Equivalent without installing:
+要求：Windows 10/11、Rust 1.90+（MSVC 工具链）、WebView2 Runtime（Windows 11 自带；Windows 10 一版会按需装）、
+构建机需要 `cargo`。界面是静态 HTML/CSS/JS，**不需要 Node.js**。
 
-```powershell
-python -m effect_tools
-```
+## 四个工具
 
-The launcher starts a tool by looking for its executable relative to the launcher: inside the frozen app it looks next to `effect-tools.exe`, and from a checkout it looks in `release/effect-tools/`, at the repository root, and in `tools/<name>/dist/`. Run the sub-tools directly while developing — the sub-tools are not installed as packages, so put their directory on `PYTHONPATH`:
+### 启动器
 
-```powershell
-$env:PYTHONPATH = "tools\erofs_parser"
-python -m erofs_parser
+| 能力 | 说明 |
+| --- | --- |
+| 分类 | `全部 / 文件解析 / 提醒 / 导入工具`，右侧菜单切换，卡片按两列排布 |
+| 启动 | 内置工具拉起 `effect-tools.exe --tool <id>`；导入工具先复核 SHA-256，再弹确认框显示绝对路径与摘要 |
+| 导入工具… | 支持 `.exe`、`.zip`、文件夹；检测入口（压缩包只有一个顶层目录时以它为根）、候选不唯一时不猜、`..` 路径越界拒绝；安装到 `<data>\tools\<name>\` 并写 `tool.json` |
+| 移除 | 只对用户导入的工具出现；确认后删除整个工具目录 |
+| 刷新 | 重新扫描 `<data>\tools`（关闭程序再打开也会重新扫描） |
+| 关于 | 版本、MIT 许可证、第三方组件声明（读取随包的 `THIRD_PARTY_NOTICES.md`） |
 
-$env:PYTHONPATH = "tools\reminder"
-python -m reminder_tool
+![导入工具](docs/import-dialog.png)
 
-$env:PYTHONPATH = "tools\knowledge_base"
-python -m knowledge_base
-```
+启动器、EROFS 解析器、提醒工具各用自己的图标（窗口标题栏与任务栏），提醒工具的托盘图标在到期时会染成橙色闪烁。
 
-The knowledge base also has a headless CLI and a packaged-build self-test:
+### EROFS 解析器
 
-```powershell
-$env:PYTHONPATH = "tools\knowledge_base"
-python -m knowledge_base.cli --db D:\kb\knowledge.db import D:\docs
-python -m knowledge_base.cli --db D:\kb\knowledge.db search "增量同步" --mode hybrid
-python -m knowledge_base.cli --db D:\kb\knowledge.db stats
-python -m knowledge_base.cli maintain --vacuum
-```
+- 选择或拖入 `.img` / `.erofs`；**拖入文件夹**会递归收集其中的镜像（上限 64 个，超过给出提示）
+- 自动推导输出目录：`system.img` → 同目录下 `system_output`
+- 调用 `fsck.erofs --extract=<输出目录> <镜像>`，日志逐行回显、显示退出码、批次进度与失败清单
+- 队列语义：解析进行中再次提交只排队，不会并发开第二个进程；拖放与按钮共用同一个队列
+- 运行环境检测：启动时显示 `fsck.erofs` 与 `cygwin1.dll` 的实际路径或缺失原因
 
-Global options (`--db`, `--model`, `--model-cache`, `--offline`) come **before** the subcommand. `import` accepts `--force`, `--no-embed`, `--purge`; `search` accepts `--limit` and `--mode {hybrid,fts,vector}`. Re-importing an unchanged tree performs no database writes. `--selftest <report.json>` (with optional `--corpus <dir>`, `--db`, `--model-cache`) exercises the whole split pipeline — worker process, model load, import, review gate, agent inbox, rendering, Chinese search, cancel — and writes a JSON report; it is the intended check for an installed build:
+![EROFS 解析器](docs/erofs.png)
 
-```powershell
-& "$env:ProgramFiles\effect-tools\tools\knowledge_base\knowledge-base.exe" `
-    --selftest "$env:TEMP\kb-selftest.json" --corpus D:\docs
-```
+### 提醒工具
 
-## Install
+- 多条提醒：添加、标记完成、重新启用、删除；列表按到期时间排序，已完成置灰
+- 每秒检查一次，到期后托盘图标闪烁（蓝 ↔ 橙），并弹一个窗内提示；「停止闪烁」立即恢复
+- 托盘：提示气泡显示下一条提醒或「提醒到期：…」，菜单含显示窗口 / 停止闪烁 / 退出，双击托盘图标唤起窗口
+- **双击 Ctrl** 唤起窗口（每 60ms 轮询 `GetAsyncKeyState`，420ms 内两次算双击）
+- 「隐藏到托盘」在后台继续提醒；**关闭窗口 = 直接退出**（与原版一致），退出时会落盘
 
-Releases carry two NSIS installers; pick one:
+![提醒工具](docs/reminder.png)
 
-| Installer | Size | Pick it when |
-| --- | --- | --- |
-| `effect-tools-setup.exe` | 61.63 MB | Normal case. The knowledge base downloads the ~90 MB embedding model on first use, then works offline. |
-| `effect-tools-setup-with-model.exe` | 102.89 MB | The target machine has **no internet access**: the ONNX model is already inside the payload. |
+### SKILL 管理器
 
-Both contain the identical portable tree (four onedir apps, payload 397.1 MB on disk after pruning); the difference is the model folder only. Each release asset has a sibling `.sha256`.
+关联远端技能仓库或本机技能目录，把 `SKILL.md` 变成卡片墙。格式对齐
+[Agent Skills 规范](https://agentskills.io)：`name` / `description` 必填，
+`license`、`metadata.version`、`allowed-tools`、`tags` 可选；解析在本地完成，卡片信息全部来自远端内容。
 
-What the installer does (per [installer/effect-tools.nsi](installer/effect-tools.nsi)):
+![SKILL 管理器](docs/skills.png)
 
-- Installs to `$PROGRAMFILES64\effect-tools` as administrator (`RequestExecutionLevel admin`), remembered in `HKLM\Software\STYTY\effect-tools\InstallDir`.
-- Shows an NSIS wizard: welcome → the [LICENSE](LICENSE) page → directory → components → install → finish, and offers to run `effect-tools.exe` when it finishes.
-- Adds a Start menu folder with the app shortcut and an uninstall shortcut; the desktop shortcut is an optional component (unchecked by default).
-- Registers a standard uninstaller at `$INSTDIR\Uninstall.exe` (also listed in Windows "Apps & features" with version, publisher and icon).
-- Uninstalling removes the desktop shortcut, the Start menu folder, the install directory and both registry keys. It does not touch your knowledge base database or downloaded models, which live under `%LOCALAPPDATA%\effect-tools\`.
+- **两种来源**：远端 git 仓库（`git clone --depth 1` / `git pull --ff-only`，可指定分支与子目录），
+  或本机目录（只读扫描，不复制）
+- **卡片**：名称、版本徽标（`version` → `metadata.version` → 提交号）、来源、许可证、标签、
+  描述概要、相对路径与文件数；不符合规范的卡片标「规范不完整」（详情里列出具体原因）
+- **搜索与过滤**：按名称/描述/标签搜索，按来源过滤；界面右侧计数显示命中数
+- **详情**：元数据、标签、文件清单、`SKILL.md` 原文，可直接打开目录或安装
+- **安装到本地**：复制到 `%USERPROFILE%\.claude\skills\<name>`（`EFFECT_TOOLS_SKILLS_DIR` 可覆盖），
+  同名整体替换；技能名不合规范时拒绝安装
+- **设计参考**：[SkillDeck](https://github.com/SpaceZephyr/skilldeck) 的卡片墙与本地目录扫描、
+  [skill-manager](https://github.com/buzhangsan/skill-manager) 与
+  [skills.sh](https://skills.sh) 的仓库安装、
+  [dsh-capability-catalog](https://www.npmjs.com/package/@khorsheed/dsh-capability-catalog) 的搜索/过滤/详情抽屉
+- 数据：`<data>\skills.json` 存来源，`<data>\skills\<id>\` 是仓库克隆
 
-## The knowledge base
+![技能详情](docs/skills-detail.png)
 
-Import `.md` / `.markdown` files or whole folders and search them. Everything runs on the machine: the text index is SQLite FTS5 with CJK bigram pre-processing, the vector index is `sqlite-vec`, and results from the two are merged with reciprocal-rank fusion. Embeddings run in-process through onnxruntime, so no document text leaves the machine. Documents are chunked along Markdown structure — code fences, tables, lists and block quotes are kept as whole slices and never split — and every hit reports its file and line number. Incremental import is real: unchanged files are skipped, an edited file only rewrites the changed paragraphs, and a renamed file is recognised as a move.
-
-Beyond search it is a reading and filing tool: Notion-style Markdown rendering with one-click `复制代码` for code blocks, a browsing mode that needs no query, a category tree where a document can belong to several categories, and seed-based filing suggestions (you give a category 2–5 example lines via right-click → `添加种子文本…`, then `智能梳理` scores documents against them). Suggestions are only ever suggestions — they are applied when you accept them.
-
-### The model is optional
-
-The default embedding model is `BAAI/bge-small-zh-v1.5` (MIT, 512-dim, 90.4 MB, distributed as the ONNX repack `Qdrant/bge-small-zh-v1.5`). It is downloaded on demand into the model directory (settings → `更改模型目录…`, `%LOCALAPPDATA%\effect-tools\models` by default) with hf-mirror.com as the source, resumable ranged downloads, and offline model packs supported. The preset-model installer already contains it.
-
-**Without the model the knowledge base still works**: full-text search, browsing, categories and reading are all available, and only the semantic half of hybrid search stays empty. Loading it adds meaning-based retrieval (`--mode hybrid` or `vector`) and better filing suggestions. Two alternative models are selectable; only models whose license permits commercial use are offered (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
-
-The database defaults to `%LOCALAPPDATA%\effect-tools\knowledge.db` and can be changed from the toolbar or with `--db`. Only index and extracted results are stored — your Markdown files stay where they are.
-
-The window's heavy work runs in a separate backend process: the UI stays responsive during imports (measured: 20 ms heartbeat, worst gap 172 ms, zero stalls) and `取消` always completes (a 20 s watchdog restarts the worker if it does not answer).
-
-## Agent integration
-
-The knowledge base never bundles an LLM. It can hand the "understanding" part to an agent you already run, and it does it through a **file inbox**, so no CLI dependency is required — OpenCode works, and so does anything that can read and write a directory (a person with a text editor included).
-
-Outline of the protocol:
-
-1. You export task packages (`导出任务包` in the settings dialog, or `export_agent_tasks`). Each task is a directory under the queue root, `%LOCALAPPDATA%\effect-tools\agent-queue` by default (`KB_AGENT_QUEUE` overrides it):
-
-   ```text
-   pending/<task>/README.md          instructions, including the exact output path
-   pending/<task>/task.json          document ids, candidate labels, JSON schema
-   pending/<task>/documents/<id>.md  one file per document
-   pending/<task>/out/               where the agent writes its answer
-   ```
-
-2. The agent reads `documents/` and writes one JSON object to `out/result.json`:
-
-   ```json
-   {"documents": [{"id": 12, "summary": "…", "tags": ["…"],
-                   "entities": [{"label": "系统", "value": "effect-tools"}],
-                   "labels": [{"label": "运维", "score": 0.9}],
-                   "enrich": [{"title": "补充说明", "text": "…"}]}]}
-   ```
-
-   One `out/<id>.json` per document is accepted as well. `README.md` in the task folder carries the same contract in Chinese, with the exact ids and the candidate label list, so an agent needs no knowledge of this codebase. Labels are never invented into the library: a label outside your candidate list is dropped.
-
-3. Back in the app, `吸收智能体结果` absorbs whatever is waiting. The app scans on start, on refresh, and on that button; each task is moved to `processed/` afterwards as an audit record.
-
-**The review gate makes agent output a proposal, not an edit.** `enrich` text does not rewrite a document: it becomes a `变更提案` (change proposal), shown side by side against the current content for you to accept or reject. The same gate protects content you have approved by hand — once you mark a chunk `锁定检阅` (locking it at its content hash), a later re-import or agent run never silently overwrites it; the difference is queued as a proposal and the library keeps the version you approved until you accept the change.
-
-### Reviewing content (`锁定检阅`)
-
-Locking a chunk records its content hash, and from then on a re-import or an agent run may not overwrite it — the difference becomes a proposal instead. Three things make that practical rather than a hidden switch:
-
-- **The selection decides the chunk.** `lock_at` takes the text the reader selected and locks the chunk that contains it, instead of acting on whatever chunk the pane happened to be showing. A lock always covers a whole chunk, because that is the unit the sync gate compares, so a partial selection is reported as `exact: false` and the selected text is stored as the lock's note — the record of what was actually read rather than an implication that the whole paragraph was.
-- **The result is visible.** `list_locks` answers with `details`: every locked chunk in reading order, with its heading, an excerpt, the time it was reviewed and what reviewed it (人工检阅 / 增量同步 / 智能体). The pane can mark each reviewed paragraph rather than showing one aggregate count.
-- **Proposals arrive with their diff.** Each proposal carries `diff`, a line-level `equal`/`insert`/`delete`/`skip` breakdown with context, so a side-by-side view can highlight the change instead of making the reader compare two panes by eye. `accept_proposals`/`reject_proposals` already take a list of ids — an empty list means "everything pending" — so batch accept/reject needs no new endpoint.
-
-### Watch folder (投递文件夹)
-
-The inbox above is for tasks the app hands *out*. The watch folder is the other direction: point it at a directory and anything dropped in gets indexed without a click. It is configured in **设置 → 定时扫描 → 投递文件夹** — that is the only entry point — and it is **off until a folder is chosen**.
+## 结构
 
 ```text
-<watch root>/
-  inbox/       ← drop .md / .markdown / .txt / .json here
-  documents/   ← generated Markdown; this is what gets indexed
-  processed/   ← the original is moved here, so it is never ingested twice
+src/
+  main.rs       入口：--tool 分支、窗口创建、拖放事件、关闭语义
+  catalog.rs    内置工具与分类、内置 + 导入工具的合并
+  importer.rs   导入工具核心：检测 / 解包 / tool.json / 扫描 / 移除 / 启动命令
+  erofs.rs      运行库定位、输出目录推导、镜像收集、队列、子进程与事件
+  reminder.rs   提醒模型、JSON 持久化、到期循环、托盘闪烁、双击 Ctrl
+  skills.rs     SKILL 管理器：来源/克隆、frontmatter 解析、扫描、安装到本地
+  commands.rs   前端可调用的全部 #[tauri::command]
+  paths.rs      数据目录、安装目录、工具根目录、运行库候选目录
+  icons.rs      内嵌 PNG 图标：窗口图标、托盘 32×32 缩放、到期橙色染色
+  *_tests.rs    单元测试（通过 #[path] 挂在各模块下）
+ui/             launcher / erofs / reminder / skills 四个页面 + app.css + 四个 .js
+icons/          五个 ico/png：effect-tools、erofs-parser、reminder-tool、skill-manager（内嵌进二进制）
+capabilities/   Tauri v2 权限（事件监听、对话框）
+installer/      effect-tools.nsi（含 /DTESTMODE、/DSANDBOXSAFE 两个验证分支）
+scripts/        dev_run / build_release / build_installer / smoke_test / fetch_erofs_runtime / capture_window
+resources/bin/  EROFS 运行库（下载得到，不入库）
+docs/           界面与安装程序截图
 ```
 
-- The extension list is configurable (default `.md .markdown .txt .json`). Text and JSON are wrapped into a Markdown document — JSON inside a fenced block, so its braces cannot be read as structure.
-- A file whose mtime is younger than ~3 s waits for the next pass, so a half-written drop is never indexed.
-- The periodic scan digests it automatically; `立即消化` (`watch_ingest`) does it on demand instead of waiting for the timer.
-- The original **always leaves `inbox/`** — that move is what marks it handled. With `archive` on it is kept under `processed/`; with `archive` off it is deleted once indexed. Both beat re-ingesting the same drop under a `-2` name and indexing a duplicate.
-- Drops are filed into a collection named after the directory, the way an ordinary import does it. Without that step the documents exist but belong to no collection, so nothing shows up in the left-hand tree and a working feature looks broken.
+前端与后端只通过 `#[tauri::command]` 和事件通信：
 
-### 知识树 (knowledge tree)
+- 命令：`catalogue`、`launch_tool`、`pick_import_file/folder`、`detect_source`、`import_tool`、`remove_tool`、`about`、
+  `erofs_env/state/pick_image/pick_output/default_output/start`、
+  `reminders_list`、`reminder_add/set_triggered/delete/stop_alerting/hide/quit`、
+  `skills_snapshot/add_source/add_local/pick_local_folder/remove_source/refresh/detail/open_folder/install`
+- 事件：`erofs://log`、`erofs://state`、`erofs://clear`、`erofs://env`、`erofs://drag`、
+  `reminder://changed`、`reminder://due`、`skills://state`、`skills://log`
 
-The toolbar's 知识树 button opens a menu of five shapes, in two granularities:
+## 数据与路径
 
-| View | Skeleton | Answers |
-| --- | --- | --- |
-| **按知识主题（全库）** | dimension → value (most-shared first) → documents | "what is this library about?" — the default |
-| **按归档分类** | collection → document → dimension → value | "what has accumulated under this category?" |
-| 按标题层级 | source → document → H1/H2/H3 | a document's outline |
-| 按目录结构 | source → directory → document | where the content lives on disk |
-| 按梳理结果 | source → document → dimension → value | what each document yielded |
-
-The two library-wide shapes are why this is not just a file outline: a value found in twelve documents is **one** node carrying `docs=12` with those documents as its leaves, instead of twelve nodes scattered under twelve files. Values carried by a single document are counted but folded away (`hidden_singletons` reports how many), because one document does not make a theme.
-
-Everything renders through the same Markdown pipeline the documents use, so the tree is searchable with `Ctrl+F` and copyable, and `knowledge_tree` never touches the model — it can be opened while an import or an analysis is running. The topic values come from 智能梳理, so the library-wide views are empty until that has run at least once; the empty state says so and names the button.
-
-### Export as one organised Markdown file (导出整理稿)
-
-The tree answers "what is in this library?" on screen; `kb_export` (the toolbar's **导出整理稿** button) answers it on paper — one file with a table of contents, an aggregate summary, and every document placed under the section its organisation gives it.
-
-Three organisation schemes: **按归档分类** (the default — the collections become the sections, with nested collections reading as `父 / 子`), **按来源目录**, or **不分组** (a flat list). Scope is the whole library or one collection subtree. The summary, the table of contents and the per-document source path are each switchable; the path switch exists so an export can be handed to someone outside without leaking internal layout.
-
-The heading hierarchy is the part that needed care. Two levels are reserved — `#` for a section, `##` for a document — so a document's own headings are **normalised** so that the shallowest one lands on `###`. Normalised rather than simply pushed down: a document written entirely in `##` has to move *less* than one starting at `#`, and one starting at `###` has to move *up*, or its own title ends up beside the export's entry for it and the file reads as two documents. `#` inside a fenced code block is a shell comment, not a heading, and is left alone.
-
-Also: a document whose source file has been deleted still exists in the index, so its section says `⚠ 内容缺失` and the reply names the path — an export that quietly omits three documents is worse than one that admits it. And with no 智能梳理 run yet the 知识汇总 section still appears, explaining that there is nothing to aggregate rather than vanishing.
-
-## Build from source
-
-Two scripts, both wrappers around PyInstaller and NSIS. They derive every path from their own location, so they run from any checkout.
-
-```powershell
-# 1. Portable tree: four onedir apps assembled into release\effect-tools
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_portable.ps1
-
-# 2. Installer built from that tree
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_installer.ps1
-```
-
-`build_portable.ps1` needs a Python with PyInstaller: it probes `.venv\Scripts\python.exe`, then `$env:PYTHON`, then `python` on `PATH`, then `py -3`, and fails with a readable message if none of them can `import PyInstaller`.
-
-Switches:
-
-| Switch | Effect |
+| 内容 | 位置 |
 | --- | --- |
-| `-Only <names>` | Rebuild only the named tools. Names: `effect-tools`, `erofs-parser`, `reminder-tool`, `knowledge-base`, comma-separated. |
-| `-SkipVerify` | Skip the WMI launch checks. Iteration and CI use this: the checks open real windows on the desktop. |
-| `-Clean` | Wipe the stage and pass `--clean` to PyInstaller. Slow; use it for a shipping build. |
+| 数据目录 | `%LOCALAPPDATA%\effect-tools`，可用环境变量 `EFFECT_TOOLS_DATA` 覆盖 |
+| 导入的工具 | `<data>\tools\<name>\`（`tool.json` + 入口文件）；安装目录下的 `tools\` 也会扫描，只读不可移除 |
+| 提醒数据 | `<data>\reminders.json`（写临时文件再改名，避免写一半） |
+| EROFS 运行库 | exe 同目录、exe 同目录下的 `bin\`；开发构建还会找仓库的 `resources\bin` |
 
-| Switch | Effect |
-| --- | --- |
-| `-BundleModel` | Stage the preset ONNX model into the payload and produce `effect-tools-setup-with-model.exe`. |
-| `-Fast` | zlib instead of solid LZMA compression in NSIS. Faster build, larger installer — testing only, never ship it. |
-| `-MakeNsisPath <path>` | Explicit `makensis.exe`, if it is not on `PATH` and not in the default locations. |
-| `-ModelCache <dir>`, `-ModelRepo <name>` | Where the preset model is read from (defaults `%LOCALAPPDATA%\effect-tools\models`, `models--Qdrant--bge-small-zh-v1.5`). |
+首次启动时若 `<data>\reminders.json` 不存在，会尝试从旧版路径
+`%APPDATA%\STYTY\effect-tools-reminder\reminders.json` 迁移一次。
 
-The build is cached per tool by a hash of that tool's sources: a plain re-run rebuilds nothing and finishes in about a second. Rebuild only what you touched:
+## 安装程序（NSIS）
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_portable.ps1 -Only knowledge-base -SkipVerify
-```
+`scripts\build_installer.ps1` 产出 `dist\effect-tools-setup.exe`（约 2.89 MB，LZMA 实心压缩）和一个同名 `.sha256`。
+脚本用 `installer\effect-tools.nsi` 编译（makensis 3.x），安装内容就是 `dist\effect-tools`（exe + `bin\` 运行库 + 声明文件）。
 
-Timing on the development machine (from the build's own `build\last-build.json`): a full payload rebuild is ~202 s (launcher 37 s, EROFS 38 s, reminder 38 s, knowledge base 85 s); the slim installer takes ~79 s, the preset-model installer ~168 s, and a no-change rebuild ~1 s.
+![安装程序](docs/installer.png)
 
-The payload is pruned after assembly — 167.9 MB (−29.7%, 412 files) removed from a 564.9 MB tree, bringing it to 397.1 MB — by dropping Qt plugin groups the apps never import (software OpenGL rasteriser, QML/Quick engine, virtual keyboard, unused platform plugins, translation catalogues other than the Chinese and English ones). `qwindows.dll`, the styles plugin, the image-format plugins, the EROFS runtime and the licence texts are deliberately kept. Both installers contain **zero `.onnx`** files unless `-BundleModel` was used.
+- 向导：欢迎 → 许可证 → 安装目录 → 组件（桌面快捷方式可选）→ 安装 → 完成（可直接勾选运行）
+- 装到 `$PROGRAMFILES64\effect-tools`，`RequestExecutionLevel admin`（写 Program Files 与 HKLM 必须提权）
+- 写 `HKLM\Software\STYTY\effect-tools\InstallDir` 与标准的「Apps & features」卸载项，开始菜单建程序与卸载两个快捷方式
+- 卸载只删安装目录与快捷方式；`%LOCALAPPDATA%\effect-tools` 下用户数据（提醒、导入的工具）**不**删除
+- 版本资源（产品名/版本/厂商）、`ManifestSupportedOS all`、`ManifestDPIAware true`
+- 未做代码签名，所以仍有「未知发布者」提示；签名需要自己的证书，脚本没有内置
 
-`release\effect-tools` and `installer\output\` are build outputs and are not committed.
+两个只用于验证的开关（正式包不带）：
 
-### Elevation and code signing
-
-The installer carries `RequestExecutionLevel admin`, so Windows raises the UAC prompt when it is opened — it writes to `$PROGRAMFILES64` and to `HKLM`. Without that line the extraction fails later with an access-denied write instead of failing up front. The script also declares `ManifestSupportedOS all` and `ManifestDPIAware true` (without the first, Windows 8.1+ reports a faked version to the process; without the second, the window is bitmap-scaled and blurry at 125%/150% scaling), and embeds a version resource so the file's Properties tab and the UAC prompt show the product and vendor rather than nothing.
-
-**`RequestExecutionLevel` does not remove the "unknown publisher" warning.** That warning comes from the file being unsigned, and only an Authenticode signature changes it. A code-signing certificate has to be issued by a trusted CA to a verified identity, so it cannot live in this repository — what is here is the wiring:
-
-```powershell
-# once a certificate exists (either form works)
-.\scripts\sign_artefacts.ps1 -PfxPath C:\secrets\codesign.pfx -PfxPassword $env:ET_SIGN_PFX_PASSWORD
-.\scripts\sign_artefacts.ps1 -Thumbprint 0123456789ABCDEF...
-
-# or let the installer build sign whatever it produced
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_installer.ps1 -Sign
-```
-
-| Environment variable | Meaning |
-| --- | --- |
-| `ET_SIGN_PFX` | Path to a `.pfx`; honoured automatically by `build_installer.ps1`, no switch needed |
-| `ET_SIGN_PFX_PASSWORD` | Its password |
-| `ET_SIGN_THUMBPRINT` | Certificate thumbprint from the Windows store (no password on the command line) |
-| `ET_SIGN_TIMESTAMP` | Timestamp server (default `http://timestamp.digicert.com`) |
-
-`sign_artefacts.ps1` signs with SHA-256 and an RFC 3161 timestamp so the signature outlives the certificate, then verifies each file with `Get-AuthenticodeSignature`. With no certificate configured it explains what is missing and exits 0, so an unsigned build still works; `-Require` (or `-RequireSign` on the installer build) turns that into a failure instead, because a release must not ship unsigned by accident.
-
-Note that signing fixes the publisher name; **SmartScreen reputation is a separate thing** and builds up over time (or immediately, with an EV certificate).
-
-## Project layout
-
-```text
-src/effect_tools/                 launcher: catalog, cards, icons, notices
-tools/erofs_parser/               EROFS parser (erofs_parser) + bin/ Cygwin runtime
-tools/reminder/                   reminder tool (reminder_tool)
-tools/knowledge_base/knowledge_base/
-  cli.py main.py                  headless CLI and the GUI entry point
-  service.py worker.py client.py  split backend: ops, worker process, Qt client
-  ops/                            agent, analysis, browse, library, maintenance, model, review
-  ui/                             window and panels, all render-only
-  store.py search.py sync.py      SQLite + sqlite-vec schema, fusion search, incremental sync
-  model_store.py embed.py         model download/caching and onnxruntime embedding
-scripts/build_portable.ps1        PyInstaller onedir build, assembly, prune, verification
-scripts/build_installer.ps1       NSIS wrapper for both installers
-scripts/validate.py               compile check + pytest (what CI runs)
-installer/effect-tools.nsi        the installer definition
-tests/                            pytest suite
-```
-
-## Testing and CI
-
-```powershell
-python scripts/validate.py    # byte-compiles src/ and tools/, then runs pytest tests
-pytest tests -q               # tests only
-```
-
-The suite is headless and currently reports **413 passed**.
-
-### Running the whole suite locally
-
-Two of its parts only run when the machine has something CI does not always have, so a bare `pytest tests` quietly does less than it appears to:
-
-| Requirement | What it unlocks | Why it is not in the repo |
+| 开关 | 行为 | 用途 |
 | --- | --- | --- |
-| `tools/erofs_parser/bin/` | `test_erofs_parser_core.py` | The Cygwin runtime is fetched by CI, not committed (`.gitignore` covers the directory) |
-| A **writable** model cache containing the ONNX file | the two model-backed tests in `test_knowledge_base_retrieval_quality.py` | The model is 90 MB |
+| `-TestMode` | 装到 `%LOCALAPPDATA%\effect-tools-test`，写 HKCU，普通用户可跑 | 不需要提权的安装/卸载演练 |
+| `-SandboxSafe` | 在上面的基础上把快捷方式放进安装目录、跳过注册表 | DSH 这类只允许写 workspace 的受限环境 |
 
-Both are found automatically when present: the EROFS test looks in `tools/erofs_parser/bin/`, and the benchmark asks `knowledge_base.embed.default_cache_dir()` and skips itself if the file is missing. The cache must be *writable* as well as present, because the loader writes a snapshot directory even for a cached model — a read-only cache fails with `模型缓存目录不可写`, which looks like a missing model but is not.
+实测：`-SandboxSafe` 包走完了「静默安装 → 文件齐全（exe + `bin\fsck.erofs.exe` + 卸载器 + 快捷方式）→ 运行安装后的 exe 并解包镜像 → 静默卸载 → 目录清空」整条链路；
+正式包与它只差目标目录、注册表根和快捷方式位置，未在提权环境下实机安装（本沙箱无法接受 UAC）。
 
-CI installs the pinned `requirements.txt` and `-e .`. Reproducing that locally in a venv is the reliable way to test, since the bundled interpreter can drift from those pins. Note that `pypi.org` is not always reachable while the regional mirrors are; `-i https://pypi.tuna.tsinghua.edu.cn/simple` works.
+导入工具的清单（`tool.json`，全部路径相对工具目录，`sha256` 是入口文件本身的摘要）：
 
-`.github/workflows/ci.yml` (`Main Branch CI`) runs on pull requests against `main`, pushes to `main`, and manual dispatch, on `windows-latest` with Python 3.12: it installs `requirements.txt` and `-e .`, downloads the pinned EROFS runtime (`affggh/erofs-utils-cygwin` release `1.4-dirty`), and runs `python scripts/validate.py`.
+```json
+{
+  "name": "pinger",
+  "entry": "ping.exe",
+  "workdir": ".",
+  "kind": "exe",
+  "icon": null,
+  "args": ["127.0.0.1", "-n", "6"],
+  "sha256": "<64 位十六进制>",
+  "imported_at": "2026-12-13T14:00:00+00:00",
+  "source": "C:\\tools\\ping.exe"
+}
+```
 
-`.github/workflows/release.yml` (`Build and Release`) runs when `Main Branch CI` completes successfully for a push to `main`, or on manual dispatch — **not on every push**. It checks out the validated commit, installs the same pinned environment, builds the portable payload with `-Clean -SkipVerify`, installs NSIS, builds the slim installer, downloads the embedding model through the project's own downloader, and builds the preset-model installer. Both installers are published to the GitHub release (tag `main-<run number>-<short sha>`) together with a `.sha256` for each, and uploaded as workflow artifacts. The model download step is `continue-on-error` so a flaky network cannot cost the slim installer, but a final step fails the job loudly if the preset-model installer is missing.
+`kind` 为 `python` 时用解释器执行 `__main__.py`：优先环境变量 `EFFECT_TOOLS_PYTHON`，
+其次程序目录下的 `python.exe`、`runtime\python.exe`、`python\python.exe`、`_internal\python.exe`。
+重写版不再内置 Python 运行时，所以纯 Python 工具需要自己准备解释器。
 
-The parts of a release that are not derived from the commit are cached, so a re-run does not pay for them again:
+## 测试与验证
 
-| cache | key | what it saves |
+- `cargo test`：44 个单元测试，覆盖导入检测（单 exe / 多候选 / `__main__.py` / zip 顶层目录 / zip-slip / 清单损坏 /
+  重名 / 扫描合并 / 移除越界）、EROFS（输出目录、后缀识别、文件夹递归与上限、拖放拒绝原因）、
+  提醒（到期判断、下一条、预览、排序、视图、持久化往返、坏数据忽略、托盘图标像素）、
+  SKILL（frontmatter：引号/块标量/metadata 嵌套/列表、规范校验、扫描跳过 `.git`/`node_modules`、
+  卡片版本与标签、旧清单兼容、真实 git 克隆与 pull）。
+- `scripts\smoke_test.ps1`：不点界面，写一条已到期的提醒 → 启动提醒工具 → 断言 `reminders.json` 里
+  `triggered` 变 true 且进程仍在运行。
+- 本轮重写已用 UI Automation 跑通的端到端路径：启动器「启动」拉起独立进程、导入工具卡片出现、
+  确认框显示路径与摘要后启动外部程序、移除工具、EROFS 用真实镜像完成一次解包（`mkfs.erofs` 造镜像 →
+  界面填路径 → `fsck.erofs` 解包 → 校验文件内容）、提醒到期后界面刷新并弹提示、
+  SKILL 管理器添加本地 git 仓库 → 3 张卡片（含版本/commit/规范校验）→ 搜索 `pdf` 命中 1/3 →
+  打开详情 → 安装到本地技能目录并校验文件。
+
+## 与 Python 版的差异
+
+| 项 | 原版 | 本版 |
 | --- | --- | --- |
-| pip wheels (`cache: pip` on `setup-python`) | `requirements.txt` hash | the ~285 MB PySide6/onnxruntime wheel set is reused instead of downloaded |
-| EROFS runtime (`tools/erofs_parser/bin`) | pinned release `1.4-dirty` | the third-party release download on every run |
-| embedding model (`model-cache`) | `bge-small-zh-v1.5-v1` | the ~91 MB ONNX download; the downloader skips files whose size already matches the remote |
+| 知识库 | 完整（混合检索、检阅门控、知识树、导出、本机 HTTP API） | **已裁剪** |
+| 进程模型 | 四个独立 exe | 一个 exe，`--tool` 分支；每个工具仍是独立进程 |
+| 界面技术 | PySide6（Qt 控件） | Tauri v2 + 静态 HTML/CSS/JS（WebView2） |
+| 安装包 | NSIS 双安装器（含模型版） | NSIS 单安装器（3 MB，无模型版） |
+| 图标 | 每个工具自己的 ico | 沿用同一套 ico：四个窗口各用各的（SKILL 管理器是新增的），exe 图标是 effect-tools |
+| SKILL 管理 | 无 | 新增：远端仓库/本地目录、规范校验、卡片墙、搜索过滤、安装到 `~/.claude/skills` |
+| Python 工具 | 打包版内置解释器查找链 | 需要 `EFFECT_TOOLS_PYTHON` 或自备 `python.exe` |
+| 测试数 | 413（含知识库） | 44（保留下来的工具 + SKILL 管理器） |
 
-The PyInstaller payload is deliberately **not** cached: a release is built with `-Clean` so the runner never reuses stale work, and the four PyInstaller runs are the measured bulk of the job (about 190 s of a ~11 min build). The model cache key carries a manual `-v1` suffix because a cache hit and a correct download are indistinguishable — bump it to force the weights to be fetched again.
+## 已知限制
 
-Releases are serialised per commit: `concurrency` on the release workflow is keyed by the validated sha with `cancel-in-progress: true`, so a second `workflow_run` for the same commit (this repository can emit two pushes for one sha) is cancelled instead of racing the first one — measured on `a78a01e`, where the duplicate died with `HTTP 403: Resource not accessible by integration` from the release API mid-build. `gh release create` additionally retries and treats an existing tag as success, so a race or a transient API failure cannot redden a release whose installers already exist.
+- 提醒的「到期」按本地时间比较，不做重复提醒/贪睡；原版也没有。
+- EROFS 解包依赖外部的 `fsck.erofs.exe` + Cygwin 运行库，本仓库只提供下载脚本。
+- 导入工具的 Python 入口只支持「解释器 + `__main__.py`」，不支持虚拟环境自动发现。
+- SKILL 管理器依赖本机 `git`（在 PATH 里）；没有 git 时远端来源会直接报错，本地目录扫描仍可用。
+- 技能来源只支持 git 仓库；zip 包 / 单个 `SKILL.md` 的导入没有做。
+- 「安装到本地」是覆盖式复制，没有卸载按钮；目标目录默认 `~/.claude/skills`，没有做 IDE/Agent 自动发现。
+- 搜索是前端过滤（名称/描述/标签），不建索引；技能很多时没有分页。
+- 安装包未签名（没有证书），因此仍有 SmartScreen「未知发布者」提示；`build_installer.ps1` 也没有接签名步骤。
+- 安装器只在 `-SandboxSafe` 模式下整链跑通过；提权安装（写 Program Files/HKLM）没有实机验证。
 
-For the EROFS parser, `fsck.erofs.exe` and the Cygwin DLLs are expected in `tools/erofs_parser/bin` (downloaded there by CI) or next to `erofs-parser.exe`. The tool runs `fsck.erofs --extract=<output_dir> <image.img>`; when you pick an IMG, the output folder defaults to a sibling named after the image stem plus `_output` (`system.img` → `system_output`). Development notes for that tool are in [tools/erofs_parser/README.md](tools/erofs_parser/README.md).
+## ⚠ DSH workspace 的低完整性标签
 
-## Known limitations
+如果从带 `Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)` 的目录（例如本仓库所在的工作区）启动，
+WebView2 的浏览器进程会因为低完整性拿不到授权而崩溃，表现为
+`failed to create webview: WindowsError(0x80070005)` 或 `0x800700AA`。修复办法是给可执行文件换标签：
 
-- At the knowledge base's minimum window size (1240×760) the reading column gives about 28.8 CJK glyphs per line, below the comfortable band. Collapsing a side column is planned, not implemented.
-- The review gate pairs a locked chunk with an incoming edit by that chunk's stored ordinal when the text was rewritten. A rewrite that also moves the chunk can pair the wrong rows.
-- UI verification screenshots taken on a headless setup render Chinese as boxes: the offscreen Qt platform in that environment has no CJK font.
-- The date extractor reads `CHG-2026-0417` as `2026-04`, because a change number can contain a `YYYY-MM` substring. The path extractor stops at a backtick and does not recognise `%VAR%` prefixes. Both are pinned by tests in `tests/test_knowledge_base_samples.py` and documented in [samples/README.md](samples/README.md) rather than left as surprises.
-- The knowledge tree's topic values come from the keyword extractor, which scores **consecutive CJK runs as overlapping bigrams** because the runtime has no segmenter. A term like 增量同步 therefore appears as 增量 and 同步 rather than as one node. Documented rather than hidden: merging adjacent bigrams in the display was rejected because it also merges unrelated pairs (数据 + 据库).
-- **The review-gate's remaining Qt work is still outstanding.** `lock_at`, `list_locks`'s `details` and the per-proposal `diff` are implemented, tested, and reachable (the lock button takes the reading pane's selection; the lock label's tooltip lists what has been reviewed), but two things are not wired: inline lock markers drawn next to each reviewed paragraph, and pre-ticking rows in the 变更提案 dialog from the `diff`.
+```powershell
+icacls .\effect-tools.exe /setintegritylevel Medium
+```
 
-## Licensing
+`dev_run.ps1`、`build_release.ps1` 和 `smoke_test.ps1` 都会自动执行这一步。
+在普通目录（如 `C:\Tools\effect-tools`）里运行不受影响。
 
-The effect-tools application code is MIT licensed (see [LICENSE](LICENSE)) and can be used commercially.
+## 许可证
 
-The bundled EROFS extraction runtime is third-party open source: `fsck.erofs.exe` from `erofs-utils-cygwin` (GPL-2.0 family) and `cygwin1.dll` with the related Cygwin runtime DLLs (GPL/LGPL/Cygwin runtime terms). Commercial use and paid distribution are allowed by these licenses, but redistribution must keep the notices and license texts and satisfy the GPL/LGPL source and redistribution obligations. The knowledge base's Python dependencies are all commercially usable (Apache-2.0, MIT, BSD, MPL-2.0 file-level copyleft for `certifi` and `tqdm`).
-
-The embedding model `BAAI/bge-small-zh-v1.5` is MIT licensed; its model card is kept at [licenses/bge-small-zh-v1.5-MODEL-CARD.md](licenses/bge-small-zh-v1.5-MODEL-CARD.md). Only models whose license permits commercial use are selectable.
-
-Everything is itemised in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), with the license texts collected in [licenses/](licenses/).
+应用代码 MIT（见 [LICENSE](LICENSE)）。随包的 EROFS 运行库是第三方 GPL 系程序（`fsck.erofs`）与
+Cygwin 运行库，只在运行时调用；再分发需保留其声明与许可证全文。详见
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

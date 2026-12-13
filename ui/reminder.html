@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>提醒工具</title>
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <main class="reminder-page">
+      <h1>提醒工具</h1>
+      <p class="subtitle">使用「隐藏到托盘」可在后台继续提醒；关闭窗口则直接退出。</p>
+
+      <div class="form-row">
+        <input type="datetime-local" id="timeInput" step="1" />
+        <input type="text" id="contentInput" placeholder="提醒内容" />
+        <button id="addBtn" class="primary">添加提醒</button>
+      </div>
+
+      <ul class="reminder-list" id="list" aria-label="提醒列表"></ul>
+
+      <div class="actions-row">
+        <button id="doneBtn">标记完成</button>
+        <button id="reopenBtn">重新启用</button>
+        <button id="deleteBtn" class="danger">删除</button>
+        <span class="spacer"></span>
+        <button id="stopBtn">停止闪烁</button>
+        <button id="hideBtn">隐藏到托盘</button>
+        <button id="exitBtn">退出</button>
+        <button id="aboutBtn">关于</button>
+      </div>
+    </main>
+
+    <div class="statusbar" id="status" role="status">就绪</div>
+
+    <div class="overlay" id="aboutOverlay">
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="aboutTitle">
+        <h2 id="aboutTitle">关于</h2>
+        <div id="aboutName"></div>
+        <div class="hint" id="aboutVersion"></div>
+        <p id="aboutLicense"></p>
+        <p class="hint">第三方组件声明（节选自 THIRD_PARTY_NOTICES.md）：</p>
+        <pre class="notices" id="aboutNotices"></pre>
+        <div class="dialog-actions">
+          <button id="aboutClose" class="primary">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="reminder.js"></script>
+  </body>
+</html>

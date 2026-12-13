@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "effect-tools",
+  "version": "2.0.0",
+  "identifier": "com.styty.effect-tools",
+  "build": {
+    "frontendDist": "ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "resources/bin": "bin"
+    },
+    "shortDescription": "effect-tools 工具箱",
+    "longDescription": "启动器、EROFS 解析器与提醒工具，单个可执行文件。"
+  }
+}

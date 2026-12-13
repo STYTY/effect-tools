@@ -1,0 +1,768 @@
+/* effect-tools：与原 PySide6 版一致的配色与排版 */
+
+:root {
+  --bg: #f4f6f8;
+  --ink: #1f2328;
+  --muted: #5d6778;
+  --line: #d8dee7;
+  --line-soft: #cbd5e1;
+  --accent: #2f80ed;
+  --accent-dark: #1f6fd1;
+  --panel: #ffffff;
+  --sidebar: #1f2933;
+  --danger: #b91c1c;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui,
+    sans-serif;
+  font-size: 14px;
+  user-select: none;
+}
+
+h1,
+h2,
+p {
+  margin: 0;
+}
+
+button {
+  font: inherit;
+  font-weight: 600;
+  padding: 7px 14px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: #f8fafc;
+  color: var(--ink);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+button:hover:not(:disabled) {
+  background: #eef2f7;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+button.primary:hover:not(:disabled) {
+  background: var(--accent-dark);
+  border-color: var(--accent-dark);
+}
+
+button.danger {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: var(--danger);
+}
+
+button.danger:hover:not(:disabled) {
+  background: #fee2e2;
+}
+
+input {
+  font: inherit;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: #fff;
+  color: var(--ink);
+  user-select: text;
+}
+
+input:focus {
+  outline: 2px solid rgba(47, 128, 237, 0.25);
+  border-color: var(--accent);
+}
+
+.card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.statusbar {
+  flex: 0 0 auto;
+  padding: 6px 16px;
+  border-top: 1px solid var(--line);
+  background: #fff;
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------------------------------------------------------------- 启动器 */
+
+.launcher {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.content {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+  padding: 22px 24px 18px;
+}
+
+.header {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  padding: 16px 18px;
+}
+
+.header h1 {
+  font-size: 24px;
+  font-weight: 700;
+}
+
+.header .summary {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.header-actions {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+  padding-top: 4px;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-content: start;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.tool-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  min-height: 148px;
+}
+
+.card-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.card-top h2 {
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.badge {
+  margin-left: auto;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: #e8f1ff;
+  color: #1d5fbf;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.desc {
+  flex: 1 1 auto;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.card-bottom {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.card-status {
+  color: var(--muted);
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.card-actions {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.sidebar {
+  display: flex;
+  flex: 0 0 210px;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px 18px 16px;
+  border-right: 1px solid #111827;
+  background: var(--sidebar);
+}
+
+.app-name {
+  color: #f8fafc;
+  font-size: 22px;
+  font-weight: 700;
+}
+
+.app-subtitle {
+  margin-top: -10px;
+  color: #9fb0c3;
+  font-size: 13px;
+}
+
+.categories {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+}
+
+.category {
+  padding: 10px 12px;
+  border-radius: 6px;
+  color: #d7dee8;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.category:hover {
+  background: #334155;
+}
+
+.category.active {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.sidebar-footer {
+  color: #9fb0c3;
+  font-size: 12.5px;
+}
+
+/* ---------------------------------------------------------------- 工具页 */
+
+.tool-page {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+  padding: 20px 22px 16px;
+}
+
+.tool-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.tool-head h1 {
+  font-size: 24px;
+  font-weight: 700;
+}
+
+.subtitle {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.tool-head .head-actions {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.runtime {
+  color: var(--muted);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+}
+
+.field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.field label {
+  flex: 0 0 74px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.field input {
+  flex: 1 1 auto;
+}
+
+.log {
+  flex: 1 1 auto;
+  min-height: 120px;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: #fff;
+  color: #1f2328;
+  font-family: Consolas, "Microsoft YaHei UI", monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.drop-overlay {
+  display: none;
+  padding: 14px;
+  border: 2px dashed var(--accent);
+  border-radius: 8px;
+  background: #eaf2fe;
+  color: var(--accent);
+  font-size: 15px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.drop-overlay.active {
+  display: block;
+}
+
+/* -------------------------------------------------------------- 提醒工具 */
+
+.reminder-page {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  padding: 20px 22px 18px;
+}
+
+.reminder-page h1 {
+  font-size: 24px;
+  font-weight: 700;
+}
+
+.form-row {
+  display: flex;
+  gap: 10px;
+}
+
+.form-row input[type="datetime-local"] {
+  flex: 0 0 210px;
+}
+
+.form-row input[type="text"] {
+  flex: 1 1 auto;
+}
+
+.reminder-list {
+  flex: 1 1 auto;
+  min-height: 120px;
+  margin: 0;
+  padding: 6px;
+  overflow-y: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: #fff;
+  list-style: none;
+}
+
+.reminder-list li {
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 13.5px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.reminder-list li:hover {
+  background: #f1f5f9;
+}
+
+.reminder-list li.selected {
+  background: #e8f1ff;
+  color: #1d5fbf;
+}
+
+.reminder-list li.done {
+  color: #8a94a6;
+}
+
+.reminder-list .empty {
+  color: var(--muted);
+  cursor: default;
+}
+
+.actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.actions-row .spacer {
+  flex: 1 1 auto;
+}
+
+/* ------------------------------------------------------------ SKILL 管理器 */
+
+.sources-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  min-height: 34px;
+}
+
+.skills-toolbar {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.skills-toolbar input[type="search"] {
+  flex: 1 1 auto;
+}
+
+.skills-toolbar select {
+  font: inherit;
+  max-width: 220px;
+  padding: 7px 9px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: #fff;
+  color: var(--ink);
+}
+
+.skills-count {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.spec-badge {
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+.installed-badge {
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.tag {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #475569;
+  font-size: 11.5px;
+}
+
+.sources-empty {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.source-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px 5px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #fff;
+  color: #334155;
+  font-size: 12.5px;
+}
+
+.source-chip strong {
+  color: var(--ink);
+}
+
+.source-chip button {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+}
+
+.skills-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 14px;
+  align-content: start;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.skill-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 168px;
+  padding: 14px;
+}
+
+.skill-card .card-top h2 {
+  font-size: 15.5px;
+  overflow-wrap: anywhere;
+}
+
+.version-badge {
+  background: #fff7ed;
+  color: #b45309;
+}
+
+.skill-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.empty-hint {
+  grid-column: 1 / -1;
+  padding: 28px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  color: var(--muted);
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.log-box {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  padding: 6px 10px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.log-box summary {
+  cursor: pointer;
+}
+
+.log-box pre {
+  max-height: 130px;
+  margin: 8px 0 2px;
+  overflow: auto;
+  color: #1f2328;
+  font-family: Consolas, "Microsoft YaHei UI", monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.detail-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 84px;
+  overflow: auto;
+}
+
+.detail-files span {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #334155;
+  font-size: 12px;
+}
+
+/* ------------------------------------------------------------------ 弹层 */
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(15, 23, 42, 0.42);
+  z-index: 20;
+}
+
+.overlay.open {
+  display: flex;
+}
+
+.dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(680px, 100%);
+  max-height: 82vh;
+  overflow-y: auto;
+  padding: 20px 18px 16px;
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.28);
+}
+
+.dialog > * {
+  flex: 0 0 auto;
+}
+
+.dialog h2 {
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.dialog p {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.dialog .hint {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.dialog .source-row {
+  display: flex;
+  gap: 8px;
+}
+
+.dialog .source-row input {
+  flex: 1 1 auto;
+  background: #f8fafc;
+}
+
+.candidates {
+  min-height: 96px;
+  max-height: 34vh;
+  margin: 0;
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fff;
+  list-style: none;
+}
+
+.candidates li {
+  padding: 7px 9px;
+  border-radius: 5px;
+  font-size: 13px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.candidates li:hover {
+  background: #f1f5f9;
+}
+
+.candidates li.selected {
+  background: #e8f1ff;
+  color: #1d5fbf;
+}
+
+.dialog-error {
+  color: var(--danger);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.dialog-note {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.notices {
+  max-height: 34vh;
+  margin: 0;
+  padding: 8px 10px;
+  overflow: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: #fff;
+  color: #1f2328;
+  font-family: Consolas, "Microsoft YaHei UI", monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.toast {
+  position: fixed;
+  right: 18px;
+  bottom: 46px;
+  max-width: 60%;
+  padding: 10px 14px;
+  border: 1px solid #fde68a;
+  border-radius: 8px;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 13px;
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.16);
+  z-index: 30;
+}
+
+:focus-visible {
+  outline: 2px solid rgba(47, 128, 237, 0.45);
+  outline-offset: 1px;
+}

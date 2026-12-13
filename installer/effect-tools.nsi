@@ -1,44 +1,54 @@
+﻿; effect-tools 安装程序（NSIS 3.x）
+;
+; 由 scripts\build_installer.ps1 调用：
+;     makensis /DAPPVERSION=2.0.0 effect-tools.nsi
+;
+; 两个构建共用这一份脚本：
+;   - 默认：装到 $PROGRAMFILES64\effect-tools，写 HKLM，需要管理员；
+;   - /DTESTMODE：装到 %LOCALAPPDATA%\effect-tools-test，写 HKCU，不需要提权。
+;     这是给自动化验证用的：可以在不弹 UAC 的情况下跑完整个安装/卸载流程。
+;
+; 载荷就是 build_release.ps1 装配出来的 dist\effect-tools（exe + bin + 声明文件）。
+
 Unicode true
 
 !define APPNAME "effect-tools"
 !ifndef APPVERSION
-  !define APPVERSION "0.1.0"
+  !define APPVERSION "2.0.0"
 !endif
 !define PUBLISHER "STYTY"
 
-Name "${APPNAME}"
-; Two builds share this script. Without BUNDLEMODEL the installer stays small and the semantic
-; model is fetched on first use; with it the ONNX model ships inside the payload so the
-; knowledge base works on a machine that has no internet access at all.
-!ifdef BUNDLEMODEL
-  OutFile "output\effect-tools-setup-with-model.exe"
+!ifdef TESTMODE
+  !define REGROOT HKCU
+  !define SETUPFILE "..\dist\effect-tools-setup-test.exe"
+  !define TARGETDIR "$LOCALAPPDATA\effect-tools-test"
+  RequestExecutionLevel user
 !else
-  OutFile "output\effect-tools-setup.exe"
+  !define REGROOT HKLM
+  !define SETUPFILE "..\dist\effect-tools-setup.exe"
+  !define TARGETDIR "$PROGRAMFILES64\effect-tools"
+  RequestExecutionLevel admin
 !endif
-InstallDir "$PROGRAMFILES64\effect-tools"
-InstallDirRegKey HKLM "Software\${PUBLISHER}\${APPNAME}" "InstallDir"
 
-; Elevation. "admin" makes Windows raise the UAC prompt when the installer is opened, because the
-; install writes to $PROGRAMFILES64 and to HKLM. Windows identifies NSIS installers by their
-; embedded manifest and asks for administrator rights; without this line the extraction later fails
-; with an access-denied write to Program Files.
-;
-; What this does NOT do is remove the "unknown publisher" warning: that comes from the file being
-; unsigned, and only an Authenticode signature changes it (see scripts/sign_artefacts.ps1).
-RequestExecutionLevel admin
+; /DSANDBOXSAFE：把开始菜单快捷方式放进安装目录、并且不写注册表。
+; 只用于在受限环境（DSH 沙箱把子进程跑在低完整性、只能写 workspace）里验证
+; 「解包 + Uninstall.exe + 卸载」这条链路；正式包永远不会带这个开关。
+!ifdef SANDBOXSAFE
+  !define SHORTCUTROOT "$INSTDIR\start-menu"
+!else
+  !define SHORTCUTROOT "$SMPROGRAMS\effect-tools"
+!endif
 
-; Declare which Windows versions the manifest claims, and that the installer is DPI aware. Without
-; ManifestSupportedOS, Windows 8.1+ reports a faked version number to the process; without
-; ManifestDPIAware the window is bitmap-scaled and looks blurry at 125%/150% scaling.
+Name "${APPNAME}"
+OutFile "${SETUPFILE}"
+InstallDir "${TARGETDIR}"
+InstallDirRegKey ${REGROOT} "Software\${PUBLISHER}\${APPNAME}" "InstallDir"
+
+; Windows 8.1+ 会向进程谎报版本号；高 DPI 下不声明会得到位图缩放后的糊界面。
 ManifestSupportedOS all
 ManifestDPIAware true
 
-; Version resource. This is what the Properties dialog and the UAC prompt read, so an unsigned
-; build still shows the product and vendor instead of nothing at all.
-; VIProductVersion requires exactly four numeric parts, so the version is extended rather than
-; hard-coded: a bumped pyproject.toml must not need a second edit here.
-!define APPVER4 "${APPVERSION}.0.0.0"
-!searchparse /noerrors "${APPVER4}" `` APPVER4 "${APPVERSION}.0.0.0"
+; 版本资源：属性页与 UAC 提示读这里，未签名的包也能显示产品名和厂商。
 VIProductVersion "${APPVERSION}.0.0.0"
 VIAddVersionKey /LANG=1033 "ProductName" "${APPNAME}"
 VIAddVersionKey /LANG=1033 "FileDescription" "${APPNAME} 安装程序"
@@ -46,17 +56,14 @@ VIAddVersionKey /LANG=1033 "FileVersion" "${APPVERSION}"
 VIAddVersionKey /LANG=1033 "ProductVersion" "${APPVERSION}"
 VIAddVersionKey /LANG=1033 "CompanyName" "${PUBLISHER}"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright (C) ${PUBLISHER}"
-; The same standard keys have to exist for every language the installer ships, otherwise makensis
-; warns 9100 and the Chinese Properties tab shows blanks.
 VIAddVersionKey /LANG=2052 "ProductName" "${APPNAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APPNAME} 安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${APPVERSION}"
 VIAddVersionKey /LANG=2052 "ProductVersion" "${APPVERSION}"
 VIAddVersionKey /LANG=2052 "CompanyName" "${PUBLISHER}"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "Copyright (C) ${PUBLISHER}"
-; LZMA solid compression is what makes the shipping installer small, and what makes it slow: on
-; a 564 MB payload it costs about 95 seconds. Iterating on the UI does not need that, so a
-; /DFAST build swaps in zlib and finishes in a fraction of the time. Shipping builds keep LZMA.
+
+; LZMA 实心压缩：发布用；迭代界面用 /DFAST 换 zlib，快很多。
 !ifdef FAST
   SetCompressor zlib
 !else
@@ -65,11 +72,9 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "Copyright (C) ${PUBLISHER}"
 
 !include "MUI2.nsh"
 
-; Icon paths are relative to this file: build_installer.ps1 does
-; Push-Location installer before calling makensis.
-Icon "..\assets\icons\effect-tools.ico"
-!define MUI_ICON "..\assets\icons\effect-tools.ico"
-!define MUI_UNICON "..\assets\icons\effect-tools.ico"
+Icon "..\icons\icon.ico"
+!define MUI_ICON "..\icons\icon.ico"
+!define MUI_UNICON "..\icons\icon.ico"
 
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\effect-tools.exe"
@@ -91,29 +96,37 @@ Icon "..\assets\icons\effect-tools.ico"
 Section "effect-tools (required)" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
-  File /r "..\release\effect-tools\*"
+  ; dist\effect-tools 里是 exe + bin\（EROFS 运行库）+ 声明与许可证
+  File /r "..\dist\effect-tools\*"
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
-  WriteRegStr HKLM "Software\${PUBLISHER}\${APPNAME}" "InstallDir" "$INSTDIR"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}" "DisplayName" "${APPNAME}"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}" "DisplayVersion" "${APPVERSION}"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}" "Publisher" "${PUBLISHER}"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}" "DisplayIcon" "$INSTDIR\effect-tools.exe"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  !ifndef SANDBOXSAFE
+  WriteRegStr ${REGROOT} "Software\${PUBLISHER}\${APPNAME}" "InstallDir" "$INSTDIR"
+  WriteRegStr ${REGROOT} "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}" "DisplayName" "${APPNAME}"
+  WriteRegStr ${REGROOT} "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}" "DisplayVersion" "${APPVERSION}"
+  WriteRegStr ${REGROOT} "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}" "Publisher" "${PUBLISHER}"
+  WriteRegStr ${REGROOT} "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}" "DisplayIcon" "$INSTDIR\effect-tools.exe"
+  WriteRegStr ${REGROOT} "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegDWORD ${REGROOT} "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}" "NoModify" 1
+  WriteRegDWORD ${REGROOT} "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}" "NoRepair" 1
+  !endif
 
-  CreateDirectory "$SMPROGRAMS\effect-tools"
-  CreateShortcut "$SMPROGRAMS\effect-tools\effect-tools.lnk" "$INSTDIR\effect-tools.exe"
-  CreateShortcut "$SMPROGRAMS\effect-tools\Uninstall effect-tools.lnk" "$INSTDIR\Uninstall.exe"
+  CreateDirectory "${SHORTCUTROOT}"
+  CreateShortcut "${SHORTCUTROOT}\effect-tools.lnk" "$INSTDIR\effect-tools.exe"
+  CreateShortcut "${SHORTCUTROOT}\卸载 effect-tools.lnk" "$INSTDIR\Uninstall.exe"
 SectionEnd
 
-Section /o "Desktop shortcut" SecDesktop
+Section /o "桌面快捷方式" SecDesktop
   CreateShortcut "$DESKTOP\effect-tools.lnk" "$INSTDIR\effect-tools.exe"
 SectionEnd
 
 Section "Uninstall"
   Delete "$DESKTOP\effect-tools.lnk"
-  RMDir /r "$SMPROGRAMS\effect-tools"
-  DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}"
-  DeleteRegKey HKLM "Software\${PUBLISHER}\${APPNAME}"
+  RMDir /r "${SHORTCUTROOT}"
+  !ifndef SANDBOXSAFE
+  DeleteRegKey ${REGROOT} "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}"
+  DeleteRegKey ${REGROOT} "Software\${PUBLISHER}\${APPNAME}"
+  !endif
+  ; 只删安装目录；%LOCALAPPDATA%\effect-tools 下的用户数据（提醒、导入的工具）保留。
   RMDir /r "$INSTDIR"
 SectionEnd

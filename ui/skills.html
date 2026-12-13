@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SKILL 管理器</title>
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <main class="tool-page">
+      <header class="tool-head">
+        <div>
+          <h1>SKILL 管理器</h1>
+          <p class="subtitle">
+            关联远端 git 仓库或本机技能目录，按每个 SKILL.md 的名称、版本与描述生成卡片；
+            卡片信息全部来自远端内容，本地不维护第二份清单。
+          </p>
+        </div>
+        <div class="head-actions">
+          <button id="addLocalBtn">添加本地目录</button>
+          <button id="addBtn" class="primary">添加远端来源</button>
+          <button id="refreshBtn">刷新</button>
+          <button id="aboutBtn">关于</button>
+        </div>
+      </header>
+
+      <div class="sources-row" id="sources"></div>
+
+      <div class="skills-toolbar">
+        <input id="searchInput" type="search" placeholder="搜索技能名称、描述、标签…" spellcheck="false" />
+        <select id="sourceFilter"></select>
+        <span class="skills-count" id="count"></span>
+      </div>
+
+      <section class="skills-grid" id="grid" aria-label="技能卡片"></section>
+
+      <details class="log-box" id="logBox">
+        <summary>拉取日志</summary>
+        <pre id="log"></pre>
+      </details>
+    </main>
+
+    <div class="statusbar" id="status" role="status">就绪</div>
+
+    <!-- 添加远端来源 -->
+    <div class="overlay" id="addOverlay">
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="addTitle">
+        <h2 id="addTitle">添加远端来源</h2>
+        <p>填一个 git 地址即可。拉取后扫描仓库里的所有 SKILL.md，按 frontmatter 生成卡片。</p>
+        <div class="field">
+          <label for="addName">名称</label>
+          <input id="addName" placeholder="可选，默认取仓库名" spellcheck="false" />
+        </div>
+        <div class="field">
+          <label for="addUrl">远端地址</label>
+          <input id="addUrl" placeholder="https://github.com/owner/repo.git" spellcheck="false" />
+        </div>
+        <div class="field">
+          <label for="addBranch">分支</label>
+          <input id="addBranch" placeholder="可选，默认分支" spellcheck="false" />
+        </div>
+        <div class="field">
+          <label for="addSubdir">子目录</label>
+          <input id="addSubdir" placeholder="可选，例如 skills/" spellcheck="false" />
+        </div>
+        <p class="hint">需要本机装了 Git（git 在 PATH 里），支持私有仓库的凭据助手。</p>
+        <div class="dialog-error" id="addError"></div>
+        <div class="dialog-actions">
+          <button id="addCancel">取消</button>
+          <button id="addConfirm" class="primary">添加并拉取</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 技能详情 -->
+    <div class="overlay" id="detailOverlay">
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
+        <h2 id="detailTitle">技能详情</h2>
+        <div class="detail-meta" id="detailMeta"></div>
+        <p id="detailDescription"></p>
+        <div class="detail-files" id="detailTags"></div>
+        <div class="dialog-error" id="detailProblems"></div>
+        <p class="hint">文件：</p>
+        <div class="detail-files" id="detailFiles"></div>
+        <p class="hint">SKILL.md：</p>
+        <pre class="notices" id="detailContent"></pre>
+        <div class="dialog-actions">
+          <button id="detailClose">关闭</button>
+          <button id="detailOpen">打开目录</button>
+          <button id="detailInstall" class="primary">安装到本地技能目录</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 通用确认 -->
+    <div class="overlay" id="confirmOverlay">
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+        <h2 id="confirmTitle">确认</h2>
+        <p id="confirmMessage"></p>
+        <div class="dialog-actions">
+          <button id="confirmCancel">取消</button>
+          <button id="confirmOk" class="primary">确定</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 关于 -->
+    <div class="overlay" id="aboutOverlay">
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="aboutTitle">
+        <h2 id="aboutTitle">关于</h2>
+        <div id="aboutName"></div>
+        <div class="hint" id="aboutVersion"></div>
+        <p id="aboutLicense"></p>
+        <p class="hint">第三方组件声明（节选自 THIRD_PARTY_NOTICES.md）：</p>
+        <pre class="notices" id="aboutNotices"></pre>
+        <div class="dialog-actions">
+          <button id="aboutClose" class="primary">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="skills.js"></script>
+  </body>
+</html>
